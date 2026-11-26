@@ -471,7 +471,6 @@ fn rejects_missing_or_mistyped_input_columns(
     Ok(())
 }
 
-
 #[rstest]
 fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
     let executor = SyncPlanExecutor::default().get_scoped();
