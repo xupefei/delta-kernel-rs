@@ -19,9 +19,9 @@ use crate::expressions::{
     VariadicExpressionOp,
 };
 use crate::plans::ir::nodes::{
-    Agg, Aggregate, DynamicScan, FileType, Filter, LoadDeletionVectors, Operator, PrefixSum,
-    Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteDeletionVectors,
-    WriteJson, WriteParquet,
+    Agg, Aggregate, DynamicScan, ExplodeBitmap, FileType, Filter, LoadDeletionVectors, Operator,
+    PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values,
+    WriteDeletionVectors, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -157,6 +157,7 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::Aggregate(n) => Op::Aggregate(n.into()),
             Operator::PrefixSum(n) => Op::PrefixSum(n.into()),
             Operator::LoadDeletionVectors(n) => Op::LoadDeletionVectors(n.into()),
+            Operator::ExplodeBitmap(n) => Op::ExplodeBitmap(n.into()),
             Operator::WriteDeletionVectors(n) => Op::WriteDeletionVectors(n.into()),
             Operator::WriteJson(n) => Op::WriteJson(n.into()),
             Operator::WriteParquet(n) => Op::WriteParquet(n.into()),
@@ -359,6 +360,16 @@ impl From<&LoadDeletionVectors> for proto_plan::LoadDeletionVectorsNode {
         proto_plan::LoadDeletionVectorsNode {
             table_root: node.table_root.to_string(),
             dv_column: Some((&node.dv_column).into()),
+            output: node.output.clone(),
+            schema: Some(node.schema.as_ref().into()),
+        }
+    }
+}
+
+impl From<&ExplodeBitmap> for proto_plan::ExplodeBitmapNode {
+    fn from(node: &ExplodeBitmap) -> Self {
+        proto_plan::ExplodeBitmapNode {
+            bitmap_column: Some((&node.bitmap_column).into()),
             output: node.output.clone(),
             schema: Some(node.schema.as_ref().into()),
         }
@@ -1171,9 +1182,10 @@ mod tests {
         IndirectDataSkippingPredicateEvaluator,
     };
     use crate::plans::ir::nodes::{
-        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, LoadDeletionVectors,
-        Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin,
-        StatsAgg, UnionAll, Values, WriteDeletionVectors, WriteJson, WriteParquet,
+        Agg, Aggregate, DynamicScan, ExplodeBitmap, FILE_META_SCHEMA, FileType, Filter,
+        LoadDeletionVectors, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
+        ScanParquet, SemiJoin, StatsAgg, UnionAll, Values, WriteDeletionVectors, WriteJson,
+        WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::{
@@ -1540,6 +1552,14 @@ mod tests {
         "load_deletion_vectors"
     )]
     #[case(
+        Operator::ExplodeBitmap(ExplodeBitmap {
+            bitmap_column: column_name!("bitmap"),
+            output: "position".to_string(),
+            schema: sample_schema(),
+        }),
+        "explode_bitmap"
+    )]
+    #[case(
         Operator::WriteDeletionVectors(WriteDeletionVectors {
             table_root: Url::parse("memory:///").unwrap(),
             random_prefix_length: None,
@@ -1571,6 +1591,7 @@ mod tests {
             Op::SemiJoin(_) => "semi_join",
             Op::PrefixSum(_) => "prefix_sum",
             Op::LoadDeletionVectors(_) => "load_deletion_vectors",
+            Op::ExplodeBitmap(_) => "explode_bitmap",
             Op::WriteDeletionVectors(_) => "write_deletion_vectors",
             Op::UnionAll(_) => "union_all",
             Op::WriteJson(_) => "write_json",
@@ -1858,6 +1879,22 @@ mod tests {
         assert_eq!(proto.table_root, "memory:///table/");
         assert_eq!(proto.dv_column.expect("dv column").path, ["metadata", "dv"]);
         assert_eq!(proto.output, "bitmap");
+        assert!(proto.schema.is_some());
+    }
+
+    #[test]
+    fn from_explode_bitmap() {
+        let node = ExplodeBitmap {
+            bitmap_column: column_name!("metadata.bitmap"),
+            output: "position".to_string(),
+            schema: sample_schema(),
+        };
+        let proto = proto_plan::ExplodeBitmapNode::from(&node);
+        assert_eq!(
+            proto.bitmap_column.expect("bitmap column").path,
+            ["metadata", "bitmap"]
+        );
+        assert_eq!(proto.output, "position");
         assert!(proto.schema.is_some());
     }
 

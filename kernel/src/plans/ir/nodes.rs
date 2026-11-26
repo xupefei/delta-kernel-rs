@@ -26,10 +26,10 @@ use crate::{FileMeta, KernelError, KernelResult};
 ///
 /// An operator that reshapes its rows (a source, projection, aggregation, or file scan) carries a
 /// caller-declared `schema` field holding its output schema. An operator that appends columns to
-/// its input, such as [`LoadDeletionVectors`] or [`WriteDeletionVectors`], also carries a `schema`
-/// field: the input schema with those columns appended. File writes such as [`WriteParquet`] emit
-/// [`FILE_META_SCHEMA`] followed by any configured statistics. [`WriteDeletionVectors`] appends
-/// its descriptor column instead.
+/// its input, such as [`LoadDeletionVectors`], [`WriteDeletionVectors`] or [`ExplodeBitmap`], also
+/// carries a `schema` field: the input schema with those columns appended. [`ExplodeBitmap`] can
+/// emit more rows than its input. File writes such as [`WriteParquet`] emit [`FILE_META_SCHEMA`]
+/// followed by any configured statistics.
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -51,6 +51,7 @@ pub enum Operator {
     PrefixSum(PrefixSum),
     LoadDeletionVectors(LoadDeletionVectors),
     WriteDeletionVectors(WriteDeletionVectors),
+    ExplodeBitmap(ExplodeBitmap),
 
     // === Binary operators (2 inputs) =========================================
     SemiJoin(SemiJoin),
@@ -1528,6 +1529,98 @@ impl WriteDeletionVectors {
     }
 }
 
+/// Expands the bitmap of each input row into one output row per position in that bitmap. Each
+/// output row holds the input columns and the position in [`Self::output`].
+///
+/// # Semantics
+///
+/// - Outputs one row for each position in the bitmap of each input row. Row order is unspecified.
+/// - A NULL bitmap, or a NULL ancestor of a nested [`Self::bitmap_column`], emits no rows. An empty
+///   bitmap emits no rows.
+/// - The bitmap format is the one documented on
+///   [`BitmapCardinality`](crate::expressions::UnaryExpressionOp::BitmapCardinality).
+/// - Malformed bytes, and a position above `i64::MAX`, are a [`KernelError::DeletionVector`]. The
+///   bytes of a NULL bitmap or NULL ancestor are not read, so they cause no error.
+/// - The output can be much larger than the input. An engine should stream it rather than build it
+///   in one batch.
+///
+/// # Errors
+///
+/// - [`KernelError::DeletionVector`] if a bitmap is not valid `bitmapData`. A position above
+///   `i64::MAX` is not valid.
+/// - [`KernelError::Schema`] if an input batch does not match the input schema, or if the node's
+///   schema does not match its input schema with the position field appended.
+#[derive(Debug, Clone)]
+pub struct ExplodeBitmap {
+    /// BINARY input column with each row's `bitmapData`. May be nested and nullable.
+    pub bitmap_column: ColumnName,
+    /// Name of the new top-level LONG column that holds one row index per output row.
+    pub output: String,
+    /// Input schema with [`Self::output`] appended (LONG, not null).
+    pub schema: SchemaRef,
+}
+
+impl ExplodeBitmap {
+    /// Builds an [`ExplodeBitmap`] that appends each position of a row's bitmap as `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `bitmap_column` is absent from `input_schema` or is not BINARY, or if
+    /// appending `output` would duplicate a top-level field name (case-insensitive).
+    pub fn try_new(
+        input_schema: &SchemaRef,
+        bitmap_column: impl Into<ColumnName>,
+        output: impl Into<String>,
+    ) -> KernelResult<Self> {
+        let bitmap_column = bitmap_column.into();
+        let output = output.into();
+        let schema =
+            Arc::new(input_schema.add([StructField::not_null(output.clone(), DataType::LONG)])?);
+        let node = Self {
+            bitmap_column,
+            output,
+            schema,
+        };
+        node.validate_input(input_schema)?;
+        Ok(node)
+    }
+
+    /// Checks this node against `input_schema`, the schema of the rows it reads.
+    ///
+    /// `try_new` runs this check. The sync executor runs it again, because a node built as a
+    /// struct literal skips `try_new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `bitmap_column` is absent from `input_schema` or is not BINARY.
+    /// Returns [`KernelError::Schema`] if `schema` is not `input_schema` with a NOT NULL LONG
+    /// field named `output` appended.
+    pub fn validate_input(&self, input_schema: &SchemaRef) -> KernelResult<()> {
+        let (field, _ancestors) = lookup_column(input_schema, &self.bitmap_column)?;
+        validate_column_type(
+            "explode bitmap",
+            "column",
+            &self.bitmap_column,
+            field,
+            &DataType::BINARY,
+        )?;
+        let expected =
+            input_schema.add([StructField::not_null(self.output.clone(), DataType::LONG)])?;
+        if self.schema.as_ref() != &expected {
+            return Err(KernelError::schema(format!(
+                "explode bitmap: schema must be the input schema plus a NOT NULL LONG `{}`",
+                self.output
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns the input schema, which is [`Self::schema`] without its last field.
+    pub(crate) fn input_schema(&self) -> KernelResult<SchemaRef> {
+        schema_without_appended_field(&self.schema)
+    }
+}
+
 /// Performs a semi join between two inputs, `inputs.len() == 2`, the child
 /// nodes are `[probe, build]` in this order. It emits a subset of probe rows;
 /// the build side acts as a filter and never contributes columns. This is
@@ -2218,6 +2311,60 @@ mod tests {
     ) {
         let table_root = Url::parse(table_root).unwrap();
         let result = WriteDeletionVectors::try_new(&input, table_root, None, bitmap_column, output);
+        assert_result_error_with_message(result, needle);
+    }
+
+    #[rstest::rstest]
+    #[case::top_level(bitmap_input(false), column_name!("bitmap"))]
+    #[case::nullable_column(bitmap_input(true), column_name!("bitmap"))]
+    #[case::nested_under_nullable_ancestor(
+        schema_ref! {
+            nullable "wrapper": {
+                nullable "bitmap": BINARY,
+            },
+        },
+        column_name!("wrapper.bitmap"),
+    )]
+    fn explode_bitmap_appends_not_null_long(
+        #[case] input: SchemaRef,
+        #[case] bitmap_column: ColumnName,
+    ) {
+        let node = ExplodeBitmap::try_new(&input, bitmap_column.clone(), "position").unwrap();
+        let names: Vec<&str> = node.schema.fields().map(|f| f.name().as_str()).collect();
+        assert_eq!(names.last(), Some(&"position"));
+        let field = node.schema.field("position").unwrap();
+        assert_eq!(field.data_type(), &DataType::LONG);
+        assert!(!field.is_nullable());
+        assert_eq!(node.output, "position");
+        assert_eq!(node.bitmap_column, bitmap_column);
+    }
+
+    #[rstest::rstest]
+    #[case::missing_bitmap_column(
+        bitmap_input(false),
+        column_name!("missing"),
+        "position",
+        "missing"
+    )]
+    #[case::wrong_type(
+        schema_ref! { nullable "bitmap": LONG },
+        column_name!("bitmap"),
+        "position",
+        "must have type"
+    )]
+    #[case::duplicate_output(
+        bitmap_input(false),
+        column_name!("bitmap"),
+        "BITMAP",
+        "Duplicate field name"
+    )]
+    fn explode_bitmap_rejects_invalid_input(
+        #[case] input: SchemaRef,
+        #[case] bitmap_column: ColumnName,
+        #[case] output: &str,
+        #[case] needle: &str,
+    ) {
+        let result = ExplodeBitmap::try_new(&input, bitmap_column, output);
         assert_result_error_with_message(result, needle);
     }
 }

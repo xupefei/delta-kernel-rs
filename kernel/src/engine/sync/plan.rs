@@ -30,8 +30,9 @@ use crate::actions::deletion_vector_writer::{KernelDeletionVector, StreamingDele
 use crate::actions::visitors::visit_deletion_vector_at;
 use crate::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Int64Array, ListArray, RecordBatch, StringArray,
+    UInt64Array,
 };
-use crate::arrow::compute::filter_record_batch;
+use crate::arrow::compute::{filter_record_batch, take_record_batch};
 use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use crate::arrow::row::{OwnedRow, RowConverter, SortField};
 use crate::engine::arrow_conversion::{TryFromArrow as _, TryIntoArrow as _};
@@ -49,9 +50,9 @@ use crate::engine_data::{EngineData, GetData, RowVisitor, TypedGetData as _};
 use crate::expressions::{ArrayData, ColumnName, PredicateRef, Scalar};
 use crate::object_store::DynObjectStore;
 use crate::plans::ir::nodes::{
-    DynamicScan, FILE_META_SCHEMA, FileType, LoadDeletionVectors, Operator, Project, RelationId,
-    RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteDeletionVectors,
-    WriteJson, WriteParquet,
+    DynamicScan, ExplodeBitmap, FILE_META_SCHEMA, FileType, LoadDeletionVectors, Operator, Project,
+    RelationId, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values,
+    WriteDeletionVectors, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult, ScopedPlanExecutor};
@@ -285,6 +286,9 @@ impl SyncPlanExecutor {
             Operator::LoadDeletionVectors(load) => {
                 self.eval_load_deletion_vectors(&load, &results[inputs[0]])
             }
+            Operator::ExplodeBitmap(explode) => {
+                self.eval_explode_bitmap(&explode, &results[inputs[0]])
+            }
             Operator::WriteDeletionVectors(write) => {
                 self.eval_write_deletion_vectors(&write, &results[inputs[0]])
             }
@@ -508,6 +512,53 @@ impl SyncPlanExecutor {
                 )
             })
             .collect()
+    }
+
+    /// Emits one row per position of each input row's bitmap. Each output row repeats the input
+    /// columns of its source row. A row with a NULL bitmap or NULL ancestor emits nothing.
+    fn eval_explode_bitmap(
+        &self,
+        explode: &ExplodeBitmap,
+        input: &[RecordBatch],
+    ) -> KernelResult<Vec<RecordBatch>> {
+        // Run the node and batch checks before the first row is emitted. A struct literal skips
+        // `ExplodeBitmap::try_new`, so the node is validated here too.
+        let input_schema = explode.input_schema()?;
+        explode.validate_input(&input_schema)?;
+        let arrow_input_schema: ArrowSchema = input_schema.as_ref().try_into_arrow()?;
+        let mut batches = Vec::new();
+        for batch in input {
+            validate_input_batch(batch, &arrow_input_schema, None)?;
+            let bitmaps = parse_nullable_bitmap_column(batch, &explode.bitmap_column)?;
+            // `parse_bitmap_data` rejects positions above `i64::MAX`, so each position fits LONG.
+            let mut pairs = bitmaps
+                .iter()
+                .enumerate()
+                .flat_map(|(row, bitmap)| {
+                    bitmap
+                        .iter()
+                        .flat_map(|bitmap| bitmap.iter())
+                        .map(move |position| (row as u64, position as i64))
+                })
+                .peekable();
+            let mut source_rows = Vec::new();
+            let mut positions = Vec::new();
+            while let Some((row, position)) = pairs.next() {
+                source_rows.push(row);
+                positions.push(position);
+                if positions.len() == EXPLODE_BITMAP_BATCH_ROWS || pairs.peek().is_none() {
+                    batches.push(explode_batch(
+                        batch,
+                        &explode.output,
+                        &source_rows,
+                        &positions,
+                    )?);
+                    source_rows.clear();
+                    positions.clear();
+                }
+            }
+        }
+        Ok(batches)
     }
 
     /// Writes the bitmap of each input row into one new DV file, and appends each row's
@@ -767,24 +818,63 @@ impl<'a> NestedColumn<'a> {
 static DV_LEAVES: LazyLock<ColumnNamesAndTypes> =
     LazyLock::new(|| DeletionVectorDescriptor::to_schema().leaves(None::<&str>));
 
+/// Parses the `bitmapData` of each row of `bitmap_column`. A row yields `None` when the column or
+/// one of its ancestors is NULL. The column may hold any BINARY layout.
+fn parse_nullable_bitmap_column(
+    batch: &RecordBatch,
+    bitmap_column: &ColumnName,
+) -> KernelResult<Vec<Option<RoaringTreemap>>> {
+    let column = NestedColumn::try_new(batch, bitmap_column)?;
+    let bitmaps = as_logical_binary(column.column, format!("bitmap column `{bitmap_column}`"))?;
+    (0..bitmaps.len())
+        .map(|row| {
+            if !column.is_present(row) {
+                return Ok(None);
+            }
+            parse_bitmap_data(bitmaps.value(row)).map(Some)
+        })
+        .collect()
+}
+
 /// Parses the `bitmapData` of each row of `bitmap_column`. The column may hold any BINARY layout.
-/// A NULL value is an error, because the node requires the column to be non-nullable.
+/// A NULL value, or a NULL ancestor, is an error, because the node requires the column and its
+/// ancestors to be non-nullable.
 fn parse_bitmap_column(
     batch: &RecordBatch,
     bitmap_column: &ColumnName,
 ) -> KernelResult<Vec<RoaringTreemap>> {
-    let column = extract_column(batch, bitmap_column.path())?;
-    let bitmaps = as_logical_binary(&column, format!("bitmap column `{bitmap_column}`"))?;
-    (0..bitmaps.len())
-        .map(|row| {
-            if bitmaps.is_null(row) {
-                return Err(KernelError::generic(format!(
+    parse_nullable_bitmap_column(batch, bitmap_column)?
+        .into_iter()
+        .map(|bitmap| {
+            bitmap.ok_or_else(|| {
+                KernelError::generic(format!(
                     "bitmap column `{bitmap_column}` holds a NULL bitmap"
-                )));
-            }
-            parse_bitmap_data(bitmaps.value(row))
+                ))
+            })
         })
         .collect()
+}
+
+/// Caps the rows of each batch that `ExplodeBitmap` emits. One input batch can expand far beyond
+/// its own size, so the cap bounds the memory of each output batch.
+const EXPLODE_BITMAP_BATCH_ROWS: usize = 65_536;
+
+/// Builds one batch of `ExplodeBitmap` output. Each input column is repeated for the source row of
+/// each output row, and `positions` becomes the last column. The input columns keep their Arrow
+/// types, because `take` copies them without a cast.
+fn explode_batch(
+    input: &RecordBatch,
+    output: &str,
+    source_rows: &[u64],
+    positions: &[i64],
+) -> KernelResult<RecordBatch> {
+    let indices = UInt64Array::from_iter_values(source_rows.iter().copied());
+    let repeated = take_record_batch(input, &indices)?;
+    append_column(
+        &repeated,
+        Field::new(output, ArrowDataType::Int64, false),
+        Arc::new(Int64Array::from_iter_values(positions.iter().copied())),
+    )
 }
 
 /// Decodes the deletion vector descriptor of each row in `dv_column`. A row yields `None` when
@@ -1170,7 +1260,7 @@ mod tests {
     use crate::arrow::array::{AsArray, Int32Array, StructArray};
     use crate::arrow::buffer::{BooleanBuffer, NullBuffer};
     use crate::arrow::compute::cast;
-    use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Fields, Int64Type};
+    use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Fields, Int32Type, Int64Type};
     use crate::engine::arrow_utils::parse_json_impl;
     #[cfg(feature = "arrow-60")]
     use crate::engine::file_groups;
@@ -1182,7 +1272,9 @@ mod tests {
     use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use crate::plans::ir::nodes::{Agg, StatsAgg};
     use crate::plans::{PlanBuilder, file_meta_from_batches};
-    use crate::schema::{MapType, MetadataValue, StructField, schema, schema_ref};
+    use crate::schema::{
+        MapType, MetadataColumnSpec, MetadataValue, StructField, schema, schema_ref,
+    };
     use crate::unit_test_utils::assert_result_error_with_message;
 
     fn write_plan(
@@ -3255,6 +3347,87 @@ mod tests {
         Ok(())
     }
 
+    /// Returns a builder that explodes the `bitmap` column of rows `(id, positions)`, where each
+    /// row's bitmap holds `positions`.
+    fn explode_builder(rows: Vec<(i64, Vec<u64>)>) -> KernelResult<PlanBuilder> {
+        let schema = schema_ref! { not_null "id": LONG, not_null "bitmap": BINARY };
+        let rows = rows
+            .into_iter()
+            .map(|(id, positions)| {
+                let bitmap =
+                    encode_bitmap_data(&RoaringTreemap::from_iter(positions.iter().copied()))?;
+                Ok(vec![Scalar::from(id), Scalar::Binary(bitmap)])
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        PlanBuilder::values(schema, rows)?.explode_bitmap(column_name!("bitmap"), "row_index")
+    }
+
+    /// Returns the LONG values of `column` across `batches`, in batch order.
+    fn long_values(batches: &[RecordBatch], column: &str) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let values = batch
+                    .column_by_name(column)
+                    .unwrap()
+                    .as_primitive::<Int64Type>();
+                values.values().to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn explode_bitmap_repeats_input_columns_per_position() -> KernelResult<()> {
+        let plan = explode_builder(vec![(1, vec![0, 9]), (2, vec![2, 3, 4])])?.build()?;
+        let batches = run_plan_checked(plan)?;
+        let mut rows: Vec<(i64, i64)> = long_values(&batches, "id")
+            .into_iter()
+            .zip(long_values(&batches, "row_index"))
+            .collect();
+        rows.sort();
+        assert_eq!(rows, vec![(1, 0), (1, 9), (2, 2), (2, 3), (2, 4)]);
+        Ok(())
+    }
+
+    #[test]
+    fn explode_bitmap_emits_no_rows_for_null_or_empty_bitmaps() -> KernelResult<()> {
+        let wrapper_type = schema! { nullable "bitmap": BINARY };
+        let schema = schema_ref! {
+            not_null "id": LONG,
+            nullable "wrapper": (wrapper_type.clone()),
+        };
+        let wrapper = |bitmap: Scalar| {
+            Scalar::Struct(
+                StructData::try_new(Arc::new(wrapper_type.clone()), vec![bitmap]).unwrap(),
+            )
+        };
+        let rows = vec![
+            // NULL ancestor.
+            vec![Scalar::from(1_i64), Scalar::null(wrapper_type.clone())],
+            // NULL bitmap.
+            vec![Scalar::from(2_i64), wrapper(Scalar::null(DataType::BINARY))],
+            // Empty bitmap.
+            vec![
+                Scalar::from(3_i64),
+                wrapper(Scalar::Binary(encode_bitmap_data(&RoaringTreemap::new())?)),
+            ],
+            // Non-empty bitmap, which still emits its row.
+            vec![
+                Scalar::from(4_i64),
+                wrapper(Scalar::Binary(encode_bitmap_data(
+                    &RoaringTreemap::from_iter([5_u64]),
+                )?)),
+            ],
+        ];
+        let plan = PlanBuilder::values(schema, rows)?
+            .explode_bitmap(column_name!("wrapper.bitmap"), "row_index")?
+            .build()?;
+        let batches = run_plan_checked(plan)?;
+        assert_eq!(long_values(&batches, "id"), vec![4]);
+        assert_eq!(long_values(&batches, "row_index"), vec![5]);
+        Ok(())
+    }
+
     #[rstest]
     #[case::large_binary(ArrowDataType::LargeBinary)]
     #[case::binary_view(ArrowDataType::BinaryView)]
@@ -3453,6 +3626,230 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(files_under(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::large_binary(ArrowDataType::LargeBinary)]
+    #[case::binary_view(ArrowDataType::BinaryView)]
+    fn explode_bitmap_accepts_bitmap_in_any_binary_layout(
+        #[case] layout: ArrowDataType,
+    ) -> KernelResult<()> {
+        let node = ExplodeBitmap::try_new(&bitmap_schema(), column_name!("bitmap"), "row_index")?;
+        let input = bitmap_batch_in_layout(&layout, &RoaringTreemap::from_iter([2u64, 8]))?;
+
+        let outputs = SyncPlanExecutor::default().eval_explode_bitmap(&node, &[input])?;
+
+        assert_eq!(long_values(&outputs, "row_index"), vec![2, 8]);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::output_name_differs("other", StructField::not_null("row_index", DataType::LONG))]
+    #[case::output_nullable("row_index", StructField::nullable("row_index", DataType::LONG))]
+    fn explode_bitmap_rejects_output_field_mismatch_before_emitting_rows(
+        #[case] output: &str,
+        #[case] last_field: StructField,
+    ) -> KernelResult<()> {
+        // A struct literal skips `ExplodeBitmap::try_new`, so the node validates its output.
+        let node = ExplodeBitmap {
+            bitmap_column: column_name!("bitmap"),
+            output: output.to_string(),
+            schema: Arc::new(StructType::try_new([
+                StructField::not_null("bitmap", DataType::BINARY),
+                last_field,
+            ])?),
+        };
+        let input = bitmap_batch_in_layout(
+            &ArrowDataType::Binary,
+            &RoaringTreemap::from_iter([2u64, 8]),
+        )?;
+
+        let result = SyncPlanExecutor::default().eval_explode_bitmap(&node, &[input]);
+
+        let Err(err) = &result else {
+            panic!("expected an error, got {result:?}");
+        };
+        assert!(
+            matches!(err.without_backtrace(), KernelError::Schema(_)),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::renamed_bitmap_column(renamed_bitmap_input())]
+    #[case::nullable_bitmap_column(nullable_bitmap_input())]
+    fn explode_bitmap_rejects_input_batch_that_differs_from_node_schema(
+        #[case] input: KernelResult<RecordBatch>,
+    ) -> KernelResult<()> {
+        let node = ExplodeBitmap::try_new(&bitmap_schema(), column_name!("bitmap"), "row_index")?;
+
+        let result = SyncPlanExecutor::default().eval_explode_bitmap(&node, &[input?]);
+
+        let Err(err) = &result else {
+            panic!("expected an error, got {result:?}");
+        };
+        assert!(
+            matches!(err.without_backtrace(), KernelError::Schema(_)),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::invalid_magic(vec![0, 0, 0, 0, 1, 2, 3, 4], "Invalid magic")]
+    #[case::position_above_i64_max(
+        encode_bitmap_data(&RoaringTreemap::from_iter([1u64 << 63])).unwrap(),
+        "is above i64::MAX",
+    )]
+    fn explode_bitmap_rejects_invalid_bitmap(
+        #[case] bitmap: Vec<u8>,
+        #[case] needle: &str,
+    ) -> KernelResult<()> {
+        let plan = PlanBuilder::values(bitmap_schema(), vec![vec![Scalar::Binary(bitmap)]])?
+            .explode_bitmap(column_name!("bitmap"), "row_index")?
+            .build()?;
+        let result = run_plan_checked(plan);
+        assert!(matches!(
+            result.as_ref().unwrap_err().without_backtrace(),
+            KernelError::DeletionVector(msg) if msg.contains(needle)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn explode_bitmap_keeps_each_input_batch_columns_separate() -> KernelResult<()> {
+        let schema = schema_ref! { not_null "id": LONG, not_null "bitmap": BINARY };
+        let node = ExplodeBitmap::try_new(&schema, column_name!("bitmap"), "row_index")?;
+        let arrow_schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
+        let batch = |id: i64, positions: &[u64]| -> KernelResult<RecordBatch> {
+            let bitmap = encode_bitmap_data(&RoaringTreemap::from_iter(positions.iter().copied()))?;
+            Ok(RecordBatch::try_new(
+                Arc::new(arrow_schema.clone()),
+                vec![
+                    Arc::new(Int64Array::from(vec![id])),
+                    Arc::new(BinaryArray::from_iter_values([bitmap])),
+                ],
+            )?)
+        };
+        let input = vec![batch(1, &[0, 9])?, batch(2, &[2, 3, 4])?, batch(3, &[7])?];
+
+        let outputs = SyncPlanExecutor::default().eval_explode_bitmap(&node, &input)?;
+
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(long_values(&outputs, "id"), vec![1, 1, 2, 2, 2, 3]);
+        assert_eq!(long_values(&outputs, "row_index"), vec![0, 9, 2, 3, 4, 7]);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::with_remainder(5, vec![EXPLODE_BITMAP_BATCH_ROWS, EXPLODE_BITMAP_BATCH_ROWS, 5])]
+    #[case::exact_multiple(0, vec![EXPLODE_BITMAP_BATCH_ROWS, EXPLODE_BITMAP_BATCH_ROWS])]
+    fn explode_bitmap_splits_large_output_into_bounded_batches(
+        #[case] extra_positions: u64,
+        #[case] expected_sizes: Vec<usize>,
+    ) -> KernelResult<()> {
+        let positions: Vec<u64> =
+            (0..2 * EXPLODE_BITMAP_BATCH_ROWS as u64 + extra_positions).collect();
+        let plan = explode_builder(vec![(7, positions.clone())])?.build()?;
+        let batches = run_plan_checked(plan)?;
+        let sizes: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(sizes, expected_sizes);
+        let mut row_indexes = long_values(&batches, "row_index");
+        row_indexes.sort();
+        let expected: Vec<i64> = positions.iter().map(|&p| p as i64).collect();
+        assert_eq!(row_indexes, expected);
+        assert!(long_values(&batches, "id").iter().all(|&id| id == 7));
+        Ok(())
+    }
+
+    /// A data file's rows are read with `DynamicScan` and their `RowIndex`, and a semi join on
+    /// (`file_id`, `row_index`) with the exploded DV keeps exactly the rows that the DV deletes.
+    #[test]
+    fn dv_semi_join_keeps_rows_deleted_by_table_dv() -> KernelResult<()> {
+        const FILE: &str = "part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet";
+        let table_root = Url::from_directory_path(
+            std::fs::canonicalize("./tests/data/table-with-dv-small/").unwrap(),
+        )
+        .unwrap();
+        // The descriptor of the file's `add` action in the table's log, which deletes rows 0 and 9.
+        let dv = DeletionVectorDescriptor::try_new(
+            DeletionVectorStorageType::PersistedRelative,
+            "vBn[lx{q8@P<9BNH/isA",
+            Some(1),
+            36,
+            2,
+        )?;
+        let file_schema = schema_ref! {
+            not_null "path": STRING,
+            not_null "file_id": STRING,
+            not_null "size": LONG,
+            not_null "filemod": LONG,
+            nullable "dv": (DeletionVectorDescriptor::to_schema()),
+        };
+        let file = PlanBuilder::values(
+            file_schema,
+            vec![vec![
+                Scalar::from(FILE),
+                Scalar::from(FILE),
+                Scalar::from(635_i64),
+                Scalar::from(1_677_811_178_336_i64),
+                Scalar::from(dv),
+            ]],
+        )?;
+        let loaded =
+            file.load_deletion_vectors(table_root.clone(), column_name!("dv"), "bitmap")?;
+        let deleted = loaded
+            .clone()
+            .explode_bitmap(column_name!("bitmap"), "row_index")?;
+
+        let scan_output = schema_ref! {
+            nullable "value": INTEGER,
+            not_null "file_id": STRING,
+            (StructField::create_metadata_column("row_index", MetadataColumnSpec::RowIndex)),
+        };
+        let scan = DynamicScan::try_new(
+            loaded.schema(),
+            scan_output,
+            FileType::Parquet,
+            table_root,
+            ["file_id"],
+            column_name!("path"),
+            column_name!("size"),
+            column_name!("filemod"),
+            None,
+        )?;
+        let rows = loaded.dynamic_scan(scan)?;
+        let plan = rows
+            .semi_join(
+                deleted,
+                [column_name!("file_id"), column_name!("row_index")],
+                [column_name!("file_id"), column_name!("row_index")],
+            )?
+            .build()?;
+        let batches = run_plan_checked(plan)?;
+
+        for batch in &batches {
+            let file_ids = batch.column_by_name("file_id").unwrap().as_string::<i32>();
+            assert!(file_ids.iter().all(|id| id == Some(FILE)));
+        }
+        let mut row_indexes = long_values(&batches, "row_index");
+        row_indexes.sort();
+        assert_eq!(row_indexes, vec![0, 9]);
+        // The data file holds the values 0 to 9, and the DV deletes the rows with values 0 and 9.
+        let mut values: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                let values = batch
+                    .column_by_name("value")
+                    .unwrap()
+                    .as_primitive::<Int32Type>();
+                values.values().to_vec()
+            })
+            .collect();
+        values.sort();
+        assert_eq!(values, vec![0, 9]);
         Ok(())
     }
 }

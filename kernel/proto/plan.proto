@@ -184,6 +184,14 @@ message LoadDeletionVectorsNode {
   delta.kernel.schema.StructType schema = 4;
 }
 
+message ExplodeBitmapNode {
+  // Input BINARY column with each row's `bitmapData`; may be nested and nullable.
+  delta.kernel.expressions.ColumnName bitmap_column = 1;
+  // Name of the new top-level LONG column that holds one row index per output row.
+  string output = 2;
+  delta.kernel.schema.StructType schema = 3;
+}
+
 message WriteDeletionVectorsNode {
   // Hierarchical base URL ending in `/`. New DV files go under it.
   string table_root = 1;
@@ -217,6 +225,7 @@ message Operator {
     SemiJoinNode semi_join = 9;
     PrefixSumNode prefix_sum = 12;
     LoadDeletionVectorsNode load_deletion_vectors = 14;
+    ExplodeBitmapNode explode_bitmap = 16;
     // Sinks (write nodes)
     WriteJsonNode write_json = 11;
     WriteParquetNode write_parquet = 13;

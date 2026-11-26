@@ -44,7 +44,7 @@ use delta_kernel_derive::internal_api;
 use url::Url;
 
 use super::ir::nodes::{
-    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter,
+    Aggregate, AggregateBuilder, DynamicScan, ExplodeBitmap, FILE_META_SCHEMA, FileType, Filter,
     LoadDeletionVectors, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
     ScanParquet, SemiJoin, UnionAll, Values, WriteDeletionVectors, WriteJson, WriteParquet,
 };
@@ -637,6 +637,25 @@ impl PlanBuilder {
         let load = LoadDeletionVectors::try_new(self.schema(), table_root, dv_column, output)?;
         let schema = Arc::clone(&load.schema);
         Ok(self.unary_op_or_absent(schema, load))
+    }
+
+    /// Emit one row per position in the `bitmapData` of each row in `bitmap_column`. Each output
+    /// row holds the input columns and the position in a new LONG column named `output`. See
+    /// [`ExplodeBitmap`].
+    ///
+    /// Over an absent input the result stays absent (with the explode output schema).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as [`ExplodeBitmap::try_new`].
+    pub fn explode_bitmap(
+        self,
+        bitmap_column: impl Into<ColumnName>,
+        output: impl Into<String>,
+    ) -> KernelResult<Self> {
+        let explode = ExplodeBitmap::try_new(self.schema(), bitmap_column, output)?;
+        let schema = Arc::clone(&explode.schema);
+        Ok(self.unary_op_or_absent(schema, explode))
     }
 
     /// Write the `bitmapData` of each row in `bitmap_column` to new deletion vector files, and
@@ -1304,6 +1323,8 @@ mod tests {
     #[case::prefix_sum(absent_over(x_schema()).prefix_sum(column_name!("x"), "offset"))]
     #[case::load_deletion_vectors(absent_over(dv_schema())
     .load_deletion_vectors(Url::parse("memory:///").unwrap(), column_name!("dv"), "bitmap"))]
+    #[case::explode_bitmap(absent_over(schema_ref! { not_null "bitmap": BINARY })
+        .explode_bitmap(column_name!("bitmap"), "pos"))]
     #[case::write_deletion_vectors(
         absent_over(schema_ref! { not_null "bitmap": BINARY }).write_deletion_vectors(
             Url::parse("memory:///").unwrap(), None, column_name!("bitmap"), "dv"))]
