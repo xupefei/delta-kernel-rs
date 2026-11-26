@@ -520,14 +520,14 @@ fn dynamic_scan_files(
 ) -> KernelResult<Vec<ScanFile>> {
     let mut files = Vec::new();
     for batch in input {
-        let path = extract_column(batch, dynamic_scan.path_column.path())?;
+        let path = extract_column_ref(batch, dynamic_scan.path_column.path())?;
         let path = path.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
             KernelError::generic(format!(
                 "Expected STRING Load path, got {:?}",
                 path.data_type()
             ))
         })?;
-        let size = extract_column(batch, dynamic_scan.file_size_column.path())?;
+        let size = extract_column_ref(batch, dynamic_scan.file_size_column.path())?;
         let size = size.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
             KernelError::generic(format!(
                 "Expected LONG Load file size, got {:?}",
@@ -544,25 +544,18 @@ fn dynamic_scan_files(
                     last_modified.data_type()
                 ))
             })?;
-        let dv = match &dynamic_scan.dv_column {
-            Some(dv_column) => {
-                let dv_path = dv_column.path();
-                let dv = extract_column(batch, dv_path)?;
-                let dv_ancestors: Vec<_> = (1..dv_path.len())
-                    .map(|len| extract_column(batch, &dv_path[..len]))
-                    .try_collect()?;
-                Some((dv, dv_ancestors))
-            }
-            None => None,
-        };
+        let dv = dynamic_scan
+            .dv_column
+            .as_ref()
+            .map(|dv_column| NestedColumn::try_new(batch, dv_column))
+            .transpose()?;
 
         for row in 0..batch.num_rows() {
             if path.is_null(row) {
                 return Err(KernelError::generic("DynamicScan path must not be null"));
             }
-            if let Some((dv, dv_ancestors)) = &dv
-                && dv.is_valid(row)
-                && dv_ancestors.iter().all(|ancestor| ancestor.is_valid(row))
+            if let Some(dv) = &dv
+                && dv.is_present(row)
             {
                 return Err(KernelError::unsupported(
                     "SyncPlanExecutor DynamicScan with deletion vectors",
@@ -592,7 +585,7 @@ fn dynamic_scan_files(
             let file_constants = dynamic_scan
                 .file_constant_columns
                 .iter()
-                .map(|name| scalar_value(extract_column(batch, &[name])?.as_ref(), row))
+                .map(|name| scalar_value(extract_column_ref(batch, &[name])?.as_ref(), row))
                 .try_collect()?;
             files.push(ScanFile {
                 meta: FileMeta {
@@ -605,6 +598,28 @@ fn dynamic_scan_files(
         }
     }
     Ok(files)
+}
+
+/// A column of a batch and its ancestor columns. Row `i` is present when the column and every
+/// ancestor are non-NULL at `i`.
+struct NestedColumn<'a> {
+    column: &'a ArrayRef,
+    ancestors: Vec<&'a ArrayRef>,
+}
+
+impl<'a> NestedColumn<'a> {
+    fn try_new(batch: &'a RecordBatch, name: &ColumnName) -> KernelResult<Self> {
+        let path = name.path();
+        let column = extract_column_ref(batch, path)?;
+        let ancestors = (1..path.len())
+            .map(|len| extract_column_ref(batch, &path[..len]))
+            .try_collect()?;
+        Ok(Self { column, ancestors })
+    }
+
+    fn is_present(&self, row: usize) -> bool {
+        self.column.is_valid(row) && self.ancestors.iter().all(|ancestor| ancestor.is_valid(row))
+    }
 }
 
 fn eval_project(project: Project, input: &[RecordBatch]) -> KernelResult<Vec<RecordBatch>> {

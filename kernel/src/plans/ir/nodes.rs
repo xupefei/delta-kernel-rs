@@ -680,19 +680,26 @@ impl DynamicScan {
     /// or has invalid nullability; or when a file-constant column is absent from either schema, is
     /// a metadata column, or has different input and output types or nullability.
     pub fn validate_input(&self, input_schema: &SchemaRef) -> KernelResult<()> {
-        static DELETION_VECTOR_DATA_TYPE: LazyLock<DataType> =
-            LazyLock::new(|| DataType::from(DeletionVectorDescriptor::to_schema()));
+        validate_base_url("dynamic scan", "base URL", &self.base_url)?;
 
-        if self.base_url.cannot_be_a_base() || !self.base_url.path().ends_with('/') {
-            return Err(KernelError::generic(format!(
-                "dynamic scan: base URL `{}` must be hierarchical and end in `/`",
-                self.base_url
-            )));
-        }
-
-        Self::validate_required_column(input_schema, &self.path_column, &DataType::STRING)?;
-        Self::validate_required_column(input_schema, &self.file_size_column, &DataType::LONG)?;
-        Self::validate_required_column(input_schema, &self.last_modified_column, &DataType::LONG)?;
+        validate_required_column(
+            "dynamic scan",
+            input_schema,
+            &self.path_column,
+            &DataType::STRING,
+        )?;
+        validate_required_column(
+            "dynamic scan",
+            input_schema,
+            &self.file_size_column,
+            &DataType::LONG,
+        )?;
+        validate_required_column(
+            "dynamic scan",
+            input_schema,
+            &self.last_modified_column,
+            &DataType::LONG,
+        )?;
         Self::validate_file_constant_columns(
             input_schema,
             &self.schema,
@@ -700,24 +707,7 @@ impl DynamicScan {
         )?;
 
         if let Some(dv_column) = &self.dv_column {
-            let fields = input_schema.fields_of_path(dv_column).map_err(|err| {
-                KernelError::generic(format!(
-                    "dynamic scan: deletion-vector column `{dv_column}` is invalid: {err}"
-                ))
-            })?;
-            let Some((field, _ancestors)) = fields.split_last() else {
-                return Err(KernelError::internal_error(
-                    "fields_of_path returned no fields",
-                ));
-            };
-            let expected = &*DELETION_VECTOR_DATA_TYPE;
-            if field.data_type() != expected {
-                return Err(KernelError::generic(format!(
-                    "dynamic scan: deletion-vector column `{dv_column}` must have type \
-                     {expected}, found {}",
-                    field.data_type()
-                )));
-            }
+            let field = validate_dv_column("dynamic scan", input_schema, dv_column)?;
             if !field.is_nullable() {
                 return Err(KernelError::generic(format!(
                     "dynamic scan: deletion-vector column `{dv_column}` must be nullable"
@@ -725,31 +715,6 @@ impl DynamicScan {
             }
         }
 
-        Ok(())
-    }
-
-    fn validate_required_column(
-        schema: &SchemaRef,
-        column: &ColumnName,
-        expected_type: &DataType,
-    ) -> KernelResult<()> {
-        let fields = schema.fields_of_path(column)?;
-        let Some((field, ancestors)) = fields.split_last() else {
-            return Err(KernelError::internal_error(
-                "fields_of_path returned no fields",
-            ));
-        };
-        if field.data_type() != expected_type {
-            return Err(KernelError::generic(format!(
-                "dynamic scan: column `{column}` must have type {expected_type}, found {}",
-                field.data_type()
-            )));
-        }
-        if field.is_nullable() || ancestors.iter().any(|field| field.is_nullable()) {
-            return Err(KernelError::generic(format!(
-                "dynamic scan: required column `{column}` is nullable"
-            )));
-        }
         Ok(())
     }
 
@@ -1404,6 +1369,92 @@ pub struct SemiJoin {
 /// ```
 #[derive(Debug, Clone)]
 pub struct UnionAll;
+
+/// Checks that `base_url` is a hierarchical URL ending in `/`, so relative paths join beneath it.
+/// `node` prefixes the error message, and `field` names the URL in it.
+fn validate_base_url(node: &str, field: &str, base_url: &Url) -> KernelResult<()> {
+    if base_url.cannot_be_a_base() || !base_url.path().ends_with('/') {
+        return Err(KernelError::generic(format!(
+            "{node}: {field} `{base_url}` must be hierarchical and end in `/`"
+        )));
+    }
+    Ok(())
+}
+
+/// Looks up `column` in `schema`. Returns the column's field and the fields of its ancestors,
+/// from the top level down. Errors from [`SchemaRef::fields_of_path`] pass through unchanged.
+fn lookup_column<'a>(
+    schema: &'a SchemaRef,
+    column: &ColumnName,
+) -> KernelResult<(&'a StructField, Vec<&'a StructField>)> {
+    let mut fields = schema.fields_of_path(column)?;
+    let field = fields
+        .pop()
+        .ok_or_else(|| KernelError::internal_error("fields_of_path returned no fields"))?;
+    Ok((field, fields))
+}
+
+/// Checks that `field`, the field of `column`, has `expected_type`. `node` prefixes the error
+/// message and `kind` names the column in it.
+fn validate_column_type(
+    node: &str,
+    kind: &str,
+    column: &ColumnName,
+    field: &StructField,
+    expected_type: &DataType,
+) -> KernelResult<()> {
+    if field.data_type() != expected_type {
+        return Err(KernelError::generic(format!(
+            "{node}: {kind} `{column}` must have type {expected_type}, found {}",
+            field.data_type()
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that `column` names a non-nullable column of `expected_type` in `schema`, and that no
+/// ancestor of it is nullable. `node` prefixes the error messages.
+fn validate_required_column(
+    node: &str,
+    schema: &SchemaRef,
+    column: &ColumnName,
+    expected_type: &DataType,
+) -> KernelResult<()> {
+    let (field, ancestors) = lookup_column(schema, column)?;
+    validate_column_type(node, "column", column, field, expected_type)?;
+    if field.is_nullable() || ancestors.iter().any(|field| field.is_nullable()) {
+        return Err(KernelError::generic(format!(
+            "{node}: required column `{column}` is nullable"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that `dv_column` names a column of the [`DeletionVectorDescriptor`] type in
+/// `input_schema`, and returns its field. Nullability is left to the caller. `node` prefixes the
+/// error messages.
+fn validate_dv_column<'a>(
+    node: &str,
+    input_schema: &'a SchemaRef,
+    dv_column: &ColumnName,
+) -> KernelResult<&'a StructField> {
+    static DELETION_VECTOR_DATA_TYPE: LazyLock<DataType> =
+        LazyLock::new(|| DataType::from(DeletionVectorDescriptor::to_schema()));
+
+    let (field, _ancestors) = lookup_column(input_schema, dv_column).map_err(|err| {
+        KernelError::generic(format!(
+            "{node}: deletion-vector column `{dv_column}` is invalid: {err}"
+        ))
+    })?;
+    validate_column_type(
+        node,
+        "deletion-vector column",
+        dv_column,
+        field,
+        &DELETION_VECTOR_DATA_TYPE,
+    )?;
+    Ok(field)
+}
 
 #[cfg(test)]
 mod tests {
