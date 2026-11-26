@@ -687,31 +687,43 @@ fn visit_expression_impl(
             visit_expression_struct_patch(visitor, patch, sibling_list_id)
         }
         Expression::Predicate(pred) => visit_predicate_impl(visitor, pred, sibling_list_id),
-        Expression::Unary(UnaryExpression { op, expr }) => {
-            let child_list_id = call!(visitor, make_field_list, 1);
-            visit_expression_impl(visitor, expr, child_list_id);
-            match op {
-                UnaryExpressionOp::ToJson {
-                    full_precision_timestamps,
-                } => (visitor.visit_to_json)(
+        // Bitmap ops have no dedicated callback: plans reach engines through the proto encoding.
+        // Their arguments are not visited, so no child list is left unconsumed.
+        Expression::Unary(UnaryExpression { op, expr }) => match op {
+            UnaryExpressionOp::BitmapCardinality | UnaryExpressionOp::BitmapMax => {
+                visit_unknown(visitor, sibling_list_id, &op.to_string());
+            }
+            UnaryExpressionOp::ToJson {
+                full_precision_timestamps,
+            } => {
+                let child_list_id = call!(visitor, make_field_list, 1);
+                visit_expression_impl(visitor, expr, child_list_id);
+                (visitor.visit_to_json)(
                     visitor.data,
                     sibling_list_id,
                     child_list_id,
                     *full_precision_timestamps,
-                ),
-                UnaryExpressionOp::UriEncodeFileLocation => (visitor
-                    .visit_uri_encode_file_location)(
-                    visitor.data,
-                    sibling_list_id,
-                    child_list_id,
-                ),
-                UnaryExpressionOp::SetTightBoundsFalse => (visitor.visit_set_tight_bounds_false)(
-                    visitor.data,
-                    sibling_list_id,
-                    child_list_id,
-                ),
+                );
             }
-        }
+            UnaryExpressionOp::UriEncodeFileLocation => {
+                let child_list_id = call!(visitor, make_field_list, 1);
+                visit_expression_impl(visitor, expr, child_list_id);
+                (visitor.visit_uri_encode_file_location)(
+                    visitor.data,
+                    sibling_list_id,
+                    child_list_id,
+                );
+            }
+            UnaryExpressionOp::SetTightBoundsFalse => {
+                let child_list_id = call!(visitor, make_field_list, 1);
+                visit_expression_impl(visitor, expr, child_list_id);
+                (visitor.visit_set_tight_bounds_false)(
+                    visitor.data,
+                    sibling_list_id,
+                    child_list_id,
+                );
+            }
+        },
         Expression::Binary(BinaryExpression { op, left, right }) => {
             let child_list_id = call!(visitor, make_field_list, 2);
             visit_expression_impl(visitor, left, child_list_id);
@@ -725,14 +737,18 @@ fn visit_expression_impl(
             visit_fn(visitor.data, sibling_list_id, child_list_id);
         }
         Expression::Variadic(VariadicExpression { op, exprs }) => {
+            let visit_fn = match op {
+                VariadicExpressionOp::Coalesce => visitor.visit_coalesce,
+                VariadicExpressionOp::Array => visitor.visit_array,
+                // Bitmap ops map to `visit_unknown`, which does not visit the arguments.
+                VariadicExpressionOp::BitmapUnion | VariadicExpressionOp::BitmapAndNot => {
+                    return visit_unknown(visitor, sibling_list_id, &op.to_string());
+                }
+            };
             let child_list_id = call!(visitor, make_field_list, exprs.len());
             for expr in exprs {
                 visit_expression_impl(visitor, expr, child_list_id);
             }
-            let visit_fn = match op {
-                VariadicExpressionOp::Coalesce => visitor.visit_coalesce,
-                VariadicExpressionOp::Array => visitor.visit_array,
-            };
             visit_fn(visitor.data, sibling_list_id, child_list_id);
         }
         Expression::CaseWhen(CaseWhenExpression {
@@ -857,7 +873,9 @@ fn visit_predicate_internal(predicate: &Predicate, visitor: &mut EngineExpressio
 
 #[cfg(test)]
 mod tests {
-    use delta_kernel::expressions::{Expression, MapToStructOptions, Scalar, lit};
+    use delta_kernel::expressions::{
+        Expression, MapToStructOptions, Scalar, UnaryExpressionOp, lit,
+    };
     use delta_kernel::schema::{IntervalDayToSecondType, IntervalYearToMonthType};
     use rstest::rstest;
 
@@ -1140,6 +1158,39 @@ mod tests {
 
         assert_eq!(top_level_id, 0);
         assert_eq!(builder.events, vec![expected]);
+    }
+
+    #[rstest]
+    #[case::cardinality(
+        Expression::unary(UnaryExpressionOp::BitmapCardinality, lit(1)),
+        "ROARING_BITMAP_CARDINALITY"
+    )]
+    #[case::max(
+        Expression::unary(UnaryExpressionOp::BitmapMax, lit(1)),
+        "ROARING_BITMAP_MAX"
+    )]
+    #[case::union(Expression::bitmap_union([lit(1)]), "ROARING_BITMAP_UNION")]
+    #[case::and_not(
+        Expression::bitmap_and_not([lit(1), lit(2)]),
+        "ROARING_BITMAP_AND_NOT"
+    )]
+    fn visit_bitmap_expression_as_unknown(
+        #[case] expression: Expression,
+        #[case] expected_name: &'static str,
+    ) {
+        let mut builder = TestExpressionBuilder::default();
+        let mut visitor = test_visitor(&mut builder);
+
+        let top_level_id = visit_expression_internal(&expression, &mut visitor);
+
+        assert_eq!(top_level_id, 0);
+        assert_eq!(
+            builder.events,
+            vec![LiteralEvent::Unknown {
+                sibling_list_id: 0,
+                name: expected_name.to_string(),
+            }]
+        );
     }
 
     #[rstest]

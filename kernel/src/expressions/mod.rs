@@ -212,6 +212,23 @@ pub enum UnaryExpressionOp {
     ///   -- '{"numRecords":2,"tightBounds":false}'
     /// ```
     SetTightBoundsFalse,
+    /// The number of positions in a `bitmapData` bitmap, as LONG. An empty bitmap gives 0.
+    ///
+    /// The input is BINARY in the Delta `bitmapData` format: the 4-byte little-endian magic
+    /// 1681511377, then the 64-bit Roaring bitmap in the portable format. The protocol requires a
+    /// 0 top bit in every key, so a position above `i64::MAX` makes the input invalid. See the
+    /// [Delta protocol](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-format).
+    /// Each position is a 0-based row index in one data file. A NULL input gives NULL. Input of
+    /// another type, and bytes that are not a valid `bitmapData` value, are an error. A count above
+    /// the LONG range is an error. Engines must not wrap it.
+    BitmapCardinality,
+    /// The largest position in a `bitmapData` bitmap, as LONG. An empty bitmap gives NULL.
+    ///
+    /// The input must be BINARY in the format described on
+    /// [`BitmapCardinality`](Self::BitmapCardinality). A NULL input gives NULL. Input of another
+    /// type, and malformed bytes, are an error. A position above the LONG range is an error.
+    /// Engines must not wrap it.
+    BitmapMax,
 }
 
 impl UnaryExpressionOp {
@@ -276,6 +293,19 @@ pub enum VariadicExpressionOp {
     /// [`Scalar::Array`] instead. The difference is that `Array` is evaluated at runtime, while
     /// `Scalar::Array` is evaluated at compile time.
     Array,
+    /// The union of one or more `bitmapData` bitmaps, as BINARY in the same format.
+    ///
+    /// Requires at least one argument, and each argument is BINARY in the format described on
+    /// [`UnaryExpressionOp::BitmapCardinality`]. Malformed bytes in any non-NULL argument are an
+    /// error, even in a row with a NULL argument. A row with a NULL argument gives NULL.
+    BitmapUnion,
+    /// The first argument minus each later argument, as BINARY in the `bitmapData` format.
+    ///
+    /// Requires at least two arguments. A position is kept only when the first argument holds it
+    /// and no later argument does. Malformed bytes in any non-NULL argument are an error, even in
+    /// a row with a NULL argument. A row with a NULL argument gives NULL. The argument format is
+    /// described on [`UnaryExpressionOp::BitmapCardinality`].
+    BitmapAndNot,
 }
 
 /// A junction (AND/OR) predicate operator over N child predicates.
@@ -1091,6 +1121,17 @@ impl Expression {
         Self::variadic(VariadicExpressionOp::Array, exprs)
     }
 
+    /// Creates a bitmap union expression over `exprs`. See [`VariadicExpressionOp::BitmapUnion`].
+    pub fn bitmap_union(exprs: impl IntoIterator<Item = impl Into<Expression>>) -> Self {
+        Self::variadic(VariadicExpressionOp::BitmapUnion, exprs)
+    }
+
+    /// Creates a bitmap and-not expression over `exprs`. See
+    /// [`VariadicExpressionOp::BitmapAndNot`].
+    pub fn bitmap_and_not(exprs: impl IntoIterator<Item = impl Into<Expression>>) -> Self {
+        Self::variadic(VariadicExpressionOp::BitmapAndNot, exprs)
+    }
+
     /// Creates a searched CASE expression from ordered condition/result `branches` and an
     /// `else_expr` fallback. Empty `branches` return `else_expr` directly.
     /// All branch results and `else_expr` must have the same logical type, including typed NULLs;
@@ -1330,6 +1371,8 @@ impl Display for UnaryExpressionOp {
             ToJson { .. } => write!(f, "TO_JSON"),
             UriEncodeFileLocation => write!(f, "URI_ENCODE_FILE_LOCATION"),
             SetTightBoundsFalse => write!(f, "SET_TIGHT_BOUNDS_FALSE"),
+            BitmapCardinality => write!(f, "ROARING_BITMAP_CARDINALITY"),
+            BitmapMax => write!(f, "ROARING_BITMAP_MAX"),
         }
     }
 }
@@ -1352,6 +1395,8 @@ impl Display for VariadicExpressionOp {
         match self {
             Coalesce => write!(f, "COALESCE"),
             Array => write!(f, "ARRAY"),
+            BitmapUnion => write!(f, "ROARING_BITMAP_UNION"),
+            BitmapAndNot => write!(f, "ROARING_BITMAP_AND_NOT"),
         }
     }
 }
@@ -1612,6 +1657,22 @@ mod tests {
                 "SET_TIGHT_BOUNDS_FALSE(Column(x))",
             ),
             (
+                Expr::unary(UnaryExpressionOp::BitmapCardinality, col!("x")),
+                "ROARING_BITMAP_CARDINALITY(Column(x))",
+            ),
+            (
+                Expr::unary(UnaryExpressionOp::BitmapMax, col!("x")),
+                "ROARING_BITMAP_MAX(Column(x))",
+            ),
+            (
+                Expr::bitmap_union([col!("x"), col!("y")]),
+                "ROARING_BITMAP_UNION(Column(x), Column(y))",
+            ),
+            (
+                Expr::bitmap_and_not([col!("x"), col!("y"), lit(0)]),
+                "ROARING_BITMAP_AND_NOT(Column(x), Column(y), 0)",
+            ),
+            (
                 Expr::case_when([(col!("x").is_null(), lit(0))], col!("x")),
                 "CASE WHEN Column(x) IS NULL THEN 0 ELSE Column(x) END",
             ),
@@ -1826,7 +1887,9 @@ mod tests {
                 UnaryExpressionOp::TO_JSON,
                 UnaryExpressionOp::ToJson { full_precision_timestamps: true },
                 UnaryExpressionOp::UriEncodeFileLocation,
-                UnaryExpressionOp::SetTightBoundsFalse
+                UnaryExpressionOp::SetTightBoundsFalse,
+                UnaryExpressionOp::BitmapCardinality,
+                UnaryExpressionOp::BitmapMax
             )]
             op: UnaryExpressionOp,
         ) {
@@ -1852,6 +1915,8 @@ mod tests {
         fn test_variadic_expression_roundtrip() {
             let expr = expr!(coalesce(col("a"), col("b"), "default"));
             assert_roundtrip(&expr);
+            assert_roundtrip(&Expression::bitmap_union([col!("a"), col!("b")]));
+            assert_roundtrip(&Expression::bitmap_and_not([col!("a"), col!("b")]));
         }
 
         #[rstest::rstest]

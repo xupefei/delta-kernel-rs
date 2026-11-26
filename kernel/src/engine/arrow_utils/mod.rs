@@ -5,6 +5,7 @@ pub(crate) mod file_type_validation;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -17,12 +18,12 @@ use self::apply_schema::apply_schema_to_struct;
 use self::file_type_validation::validate_file_values_for_read;
 use crate::arrow::array::cast::AsArray;
 use crate::arrow::array::{
-    Array as ArrowArray, ArrayRef as ArrowArrayRef, GenericListArray, GenericListViewArray,
-    MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, StringArray, StructArray, make_array,
-    new_empty_array, new_null_array,
+    Array as ArrowArray, ArrayRef as ArrowArrayRef, BinaryArray, GenericListArray,
+    GenericListViewArray, MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, StringArray,
+    StructArray, make_array, new_empty_array, new_null_array,
 };
 use crate::arrow::buffer::NullBuffer;
-use crate::arrow::compute::{CastOptions, cast_with_options};
+use crate::arrow::compute::{CastOptions, cast, cast_with_options};
 use crate::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef,
     Fields as ArrowFields, Int64Type, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
@@ -1641,6 +1642,26 @@ struct NullMapPlaceholderEncoder;
 impl Encoder for NullMapPlaceholderEncoder {
     fn encode(&mut self, _idx: usize, out: &mut Vec<u8>) {
         out.extend_from_slice(b"null");
+    }
+}
+
+/// Returns `input` as a BINARY array, the logical BINARY type that holds `bitmapData`. Arrow
+/// `LargeBinary` and `BinaryView` arrays are cast to `Binary`. Any other type is an error that
+/// names `op`.
+pub(crate) fn as_logical_binary(
+    input: &ArrowArrayRef,
+    op: impl Display,
+) -> KernelResult<BinaryArray> {
+    match input.data_type() {
+        ArrowDataType::Binary => Ok(input.as_binary::<i32>().clone()),
+        ArrowDataType::LargeBinary | ArrowDataType::BinaryView => {
+            Ok(cast(input, &ArrowDataType::Binary)?
+                .as_binary::<i32>()
+                .clone())
+        }
+        other => Err(KernelError::invalid_expression(format!(
+            "{op} requires a BINARY input, got {other}"
+        ))),
     }
 }
 

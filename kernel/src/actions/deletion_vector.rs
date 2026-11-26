@@ -701,6 +701,47 @@ pub(crate) fn create_dv_crc32() -> Crc<u32> {
     Crc::<u32>::new(&CRC_32_ISO_HDLC)
 }
 
+/// Parses a Delta `bitmapData` value. Rejects bytes after the bitmap. Rejects a bitmap with a
+/// position above `i64::MAX`, because the protocol requires a 0 top bit in every key.
+#[cfg(any(
+    test,
+    feature = "internal-api",
+    all(feature = "arrow-expression", feature = "default-engine-base")
+))]
+#[internal_api]
+pub(crate) fn parse_bitmap_data(bytes: &[u8]) -> KernelResult<RoaringTreemap> {
+    let (bitmap, rest) = parse_bitmap_prefix(bytes)?;
+    if !rest.is_empty() {
+        return Err(KernelError::DeletionVector(format!(
+            "Deletion vector bitmap data has {} unexpected bytes after the bitmap",
+            rest.len()
+        )));
+    }
+    if let Some(max) = bitmap.max().filter(|max| *max > i64::MAX as u64) {
+        return Err(KernelError::DeletionVector(format!(
+            "Deletion vector bitmap position {max} is above i64::MAX"
+        )));
+    }
+    Ok(bitmap)
+}
+
+/// Encodes `bitmap` as a `bitmapData` value: the portable magic, then the portable Roaring bitmap.
+/// Positions above `i64::MAX` are accepted here, but `parse_bitmap_data` rejects them.
+#[cfg(any(
+    feature = "internal-api",
+    all(feature = "arrow-expression", feature = "default-engine-base")
+))]
+#[internal_api]
+pub(crate) fn encode_bitmap_data(bitmap: &RoaringTreemap) -> KernelResult<Vec<u8>> {
+    let mut bytes =
+        Vec::with_capacity(INLINE_DELETION_VECTOR_MAGIC_SIZE + bitmap.serialized_size());
+    bytes.extend_from_slice(&ROARING_BITMAP_PORTABLE_MAGIC.to_le_bytes());
+    bitmap
+        .serialize_into(&mut bytes)
+        .map_err(|err| KernelError::DeletionVector(err.to_string()))?;
+    Ok(bytes)
+}
+
 /// Parses the little-endian portable magic and the portable 64-bit Roaring bitmap at the start of
 /// `bytes`. Returns the bitmap and the bytes after it. Rejects the native magic.
 fn parse_bitmap_prefix(bytes: &[u8]) -> KernelResult<(RoaringTreemap, &[u8])> {
@@ -1252,6 +1293,76 @@ mod tests {
         assert!(
             msg.contains("Native serialization in deletion vector bitmap data is not supported")
         );
+    }
+
+    #[cfg(any(
+        feature = "internal-api",
+        all(feature = "arrow-expression", feature = "default-engine-base")
+    ))]
+    #[rstest::rstest]
+    #[case::positions(RoaringTreemap::from_iter([0, 9, 1 << 33]))]
+    #[case::empty(RoaringTreemap::new())]
+    fn test_encode_bitmap_data_round_trips_through_parse(#[case] bitmap: RoaringTreemap) {
+        let bytes = encode_bitmap_data(&bitmap).unwrap();
+        assert_eq!(bytes[..4], ROARING_BITMAP_PORTABLE_MAGIC.to_le_bytes());
+        assert_eq!(parse_bitmap_data(&bytes).unwrap(), bitmap);
+    }
+
+    #[rstest::rstest]
+    #[case::empty(vec![], "at least 4 bytes")]
+    #[case::short_magic(vec![0x11, 0x22], "at least 4 bytes")]
+    #[case::wrong_magic(vec![0, 0, 0, 0], "Invalid magic 0")]
+    #[case::native_magic(
+        ROARING_BITMAP_NATIVE_MAGIC.to_le_bytes().to_vec(),
+        "Native serialization in deletion vector bitmap data is not supported"
+    )]
+    fn test_parse_bitmap_data_rejects_invalid_header(
+        #[case] bytes: Vec<u8>,
+        #[case] expected_error: &str,
+    ) {
+        let error = parse_bitmap_data(&bytes).unwrap_err();
+        assert!(matches!(&error, KernelError::DeletionVector(_)));
+        assert!(
+            error.to_string().contains(expected_error),
+            "expected error containing {expected_error:?}, got {error}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::truncated_bitmap(truncated_portable_bytes())]
+    #[case::trailing_byte(trailing_byte_portable_bytes())]
+    #[case::garbage_after_magic(
+        [
+            ROARING_BITMAP_PORTABLE_MAGIC.to_le_bytes().as_slice(),
+            [0xFF_u8; 16].as_slice(),
+        ]
+        .concat()
+    )]
+    fn test_parse_bitmap_data_rejects_malformed_bitmap(#[case] bytes: Vec<u8>) {
+        let error = parse_bitmap_data(&bytes).unwrap_err();
+        assert!(matches!(&error, KernelError::DeletionVector(_)), "{error}");
+    }
+
+    /// Returns a valid portable `bitmapData` value. The encoding is built here, not with
+    /// `encode_bitmap_data`, so the malformed-input cases compile in every feature set.
+    fn portable_bytes() -> Vec<u8> {
+        let mut bytes = ROARING_BITMAP_PORTABLE_MAGIC.to_le_bytes().to_vec();
+        RoaringTreemap::from_iter([1, 2, 3])
+            .serialize_into(&mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    fn truncated_portable_bytes() -> Vec<u8> {
+        let mut bytes = portable_bytes();
+        bytes.pop();
+        bytes
+    }
+
+    fn trailing_byte_portable_bytes() -> Vec<u8> {
+        let mut bytes = portable_bytes();
+        bytes.push(0);
+        bytes
     }
 
     #[test]

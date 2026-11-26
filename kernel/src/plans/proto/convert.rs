@@ -441,7 +441,9 @@ impl From<&UnaryExpression> for proto_expr::UnaryExpression {
                     full_precision_timestamps,
                 } => full_precision_timestamps,
                 UnaryExpressionOp::UriEncodeFileLocation
-                | UnaryExpressionOp::SetTightBoundsFalse => false,
+                | UnaryExpressionOp::SetTightBoundsFalse
+                | UnaryExpressionOp::BitmapCardinality
+                | UnaryExpressionOp::BitmapMax => false,
             },
         }
     }
@@ -576,6 +578,10 @@ impl From<UnaryExpressionOp> for proto_expr::UnaryExpressionOp {
             UnaryExpressionOp::SetTightBoundsFalse => {
                 proto_expr::UnaryExpressionOp::SetTightBoundsFalse
             }
+            UnaryExpressionOp::BitmapCardinality => {
+                proto_expr::UnaryExpressionOp::BitmapCardinality
+            }
+            UnaryExpressionOp::BitmapMax => proto_expr::UnaryExpressionOp::BitmapMax,
         }
     }
 }
@@ -596,6 +602,8 @@ impl From<VariadicExpressionOp> for proto_expr::VariadicExpressionOp {
         match op {
             VariadicExpressionOp::Coalesce => proto_expr::VariadicExpressionOp::Coalesce,
             VariadicExpressionOp::Array => proto_expr::VariadicExpressionOp::Array,
+            VariadicExpressionOp::BitmapUnion => proto_expr::VariadicExpressionOp::BitmapUnion,
+            VariadicExpressionOp::BitmapAndNot => proto_expr::VariadicExpressionOp::BitmapAndNot,
         }
     }
 }
@@ -2114,6 +2122,11 @@ mod tests {
         UnaryExpressionOp::SetTightBoundsFalse,
         proto_expr::UnaryExpressionOp::SetTightBoundsFalse
     )]
+    #[case(
+        UnaryExpressionOp::BitmapCardinality,
+        proto_expr::UnaryExpressionOp::BitmapCardinality
+    )]
+    #[case(UnaryExpressionOp::BitmapMax, proto_expr::UnaryExpressionOp::BitmapMax)]
     fn from_unary_expression_op(
         #[case] op: UnaryExpressionOp,
         #[case] expected: proto_expr::UnaryExpressionOp,
@@ -2145,6 +2158,14 @@ mod tests {
         proto_expr::VariadicExpressionOp::Coalesce
     )]
     #[case(VariadicExpressionOp::Array, proto_expr::VariadicExpressionOp::Array)]
+    #[case(
+        VariadicExpressionOp::BitmapUnion,
+        proto_expr::VariadicExpressionOp::BitmapUnion
+    )]
+    #[case(
+        VariadicExpressionOp::BitmapAndNot,
+        proto_expr::VariadicExpressionOp::BitmapAndNot
+    )]
     fn from_variadic_expression_op(
         #[case] op: VariadicExpressionOp,
         #[case] expected: proto_expr::VariadicExpressionOp,

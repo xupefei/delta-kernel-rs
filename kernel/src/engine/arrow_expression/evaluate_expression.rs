@@ -6,15 +6,18 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use itertools::Itertools;
+use roaring::RoaringTreemap;
 use tracing::warn;
 
 use super::timestamp_timezone::TimestampTimezone;
+use crate::actions::deletion_vector::{encode_bitmap_data, parse_bitmap_data};
 use crate::actions::set_tight_bounds_false;
 use crate::arrow::array::types::*;
 use crate::arrow::array::{
-    self as arrow_array, Array, ArrayBuilder, ArrayData, ArrayRef, AsArray, BooleanArray, Datum,
-    LargeStringBuilder, ListArray, MapArray, MutableArrayData, NullBufferBuilder, RecordBatch,
-    StringArray, StringArrayType, StringViewBuilder, StructArray, make_array, new_null_array,
+    self as arrow_array, Array, ArrayBuilder, ArrayData, ArrayRef, AsArray, BinaryArray,
+    BooleanArray, Datum, Int64Array, LargeStringBuilder, ListArray, MapArray, MutableArrayData,
+    NullBufferBuilder, RecordBatch, StringArray, StringArrayType, StringViewBuilder, StructArray,
+    make_array, new_null_array,
 };
 use crate::arrow::buffer::{NullBuffer, OffsetBuffer};
 use crate::arrow::compute::kernels::cast_utils::{Parser, string_to_datetime};
@@ -37,7 +40,9 @@ use crate::engine::arrow_conversion::{LIST_ARRAY_ROOT, TryFromKernel, TryIntoArr
 use crate::engine::arrow_expression::opaque::{
     ArrowOpaqueExpressionOpAdaptor, ArrowOpaquePredicateOpAdaptor,
 };
-use crate::engine::arrow_utils::{list_type_with_element, parse_json_to_struct, prim_array_cmp};
+use crate::engine::arrow_utils::{
+    as_logical_binary, list_type_with_element, parse_json_to_struct, prim_array_cmp,
+};
 use crate::engine::ensure_data_types::{ValidationMode, ensure_data_types};
 use crate::error::{KernelError, KernelResult};
 use crate::expressions::{
@@ -322,14 +327,9 @@ pub fn evaluate_expression(
         (Unary(UnaryExpression { op, expr }), result_type) => {
             let output_type = match op {
                 ToJson { .. } | UriEncodeFileLocation | SetTightBoundsFalse => DataType::STRING,
+                BitmapCardinality | BitmapMax => DataType::LONG,
             };
-            if let Some(expected) = result_type
-                && *expected != output_type
-            {
-                return Err(KernelError::invalid_expression(format!(
-                    "{op} operator produces {output_type}, but caller expects {expected}"
-                )));
-            }
+            check_result_type(op, &output_type, result_type)?;
             let input = evaluate_expression(expr, batch, None)?;
             match op {
                 ToJson {
@@ -353,6 +353,8 @@ pub fn evaluate_expression(
                     })?;
                     Ok(rewritten.map_or(Cow::Borrowed(stats), Cow::Owned))
                 }),
+                BitmapCardinality => map_bitmap_rows(op, &input, |bitmap| Some(bitmap.len())),
+                BitmapMax => map_bitmap_rows(op, &input, RoaringTreemap::max),
             }
         }
         (Binary(BinaryExpression { op, left, right }), _) => {
@@ -368,6 +370,23 @@ pub fn evaluate_expression(
             };
 
             validate_array_type(eval(&left_arr, &right_arr)?, result_type)
+        }
+        (
+            Variadic(VariadicExpression {
+                op: op @ (BitmapUnion | BitmapAndNot),
+                exprs,
+            }),
+            result_type,
+        ) => {
+            // Union folds every argument into the first. And-not removes each later argument from
+            // the first, so it needs at least two arguments.
+            let (min_args, fold): (usize, fn(&mut RoaringTreemap, &RoaringTreemap)) =
+                if *op == BitmapUnion {
+                    (1, |acc, other| *acc |= other)
+                } else {
+                    (2, |acc, other| *acc -= other)
+                };
+            evaluate_bitmap_fold(op, exprs, batch, result_type, min_args, fold)
         }
         (
             Variadic(VariadicExpression {
@@ -904,6 +923,132 @@ pub fn evaluate_predicate(
             "Unknown predicate: {name:?}"
         ))),
     }
+}
+
+/// Checks that a result of `output_type` matches the `result_type` the caller expects, when one
+/// is given. `op` names the operator in the error.
+fn check_result_type(
+    op: impl Display,
+    output_type: &DataType,
+    result_type: Option<&DataType>,
+) -> KernelResult<()> {
+    match result_type {
+        Some(expected) if expected != output_type => Err(KernelError::invalid_expression(format!(
+            "{op} operator produces {output_type}, but caller expects {expected}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Maps each non-NULL `bitmapData` row of `input` to `value` as a LONG array. A bitmap whose
+/// `value` is `None` gives NULL, and a value beyond the LONG range is an error.
+fn map_bitmap_rows(
+    op: &UnaryExpressionOp,
+    input: &ArrayRef,
+    value: impl Fn(&RoaringTreemap) -> Option<u64>,
+) -> KernelResult<ArrayRef> {
+    let rows = as_logical_binary(input, op)?;
+    let values = rows
+        .iter()
+        .map(|row| -> KernelResult<Option<i64>> {
+            let Some(bytes) = row else {
+                return Ok(None);
+            };
+            let bitmap = parse_bitmap_data(bytes)?;
+            value(&bitmap)
+                .map(|position| {
+                    i64::try_from(position).map_err(|_| {
+                        KernelError::invalid_expression(format!(
+                            "{op} result {position} exceeds the LONG range"
+                        ))
+                    })
+                })
+                .transpose()
+        })
+        .collect::<KernelResult<Vec<_>>>()?;
+    Ok(Arc::new(Int64Array::from(values)))
+}
+
+/// Folds the `bitmapData` arguments of a variadic bitmap expression row by row. Every non-NULL
+/// argument is parsed, so malformed bytes are an error even in a row with a NULL argument. A row
+/// with a NULL argument gives NULL.
+fn evaluate_bitmap_fold(
+    op: impl Display,
+    exprs: &[Expression],
+    batch: &RecordBatch,
+    result_type: Option<&DataType>,
+    min_args: usize,
+    fold: impl Fn(&mut RoaringTreemap, &RoaringTreemap),
+) -> KernelResult<ArrayRef> {
+    check_result_type(&op, &DataType::BINARY, result_type)?;
+    if exprs.len() < min_args {
+        return Err(KernelError::invalid_expression(format!(
+            "{op} requires at least {min_args} arguments, got {}",
+            exprs.len()
+        )));
+    }
+    let arrays = exprs
+        .iter()
+        .map(|expr| evaluate_expression(expr, batch, None))
+        .collect::<KernelResult<Vec<_>>>()?;
+    let inputs = arrays
+        .iter()
+        .map(|array| as_logical_binary(array, &op))
+        .collect::<KernelResult<Vec<_>>>()?;
+    let num_rows = batch.num_rows();
+    if inputs.iter().any(|input| input.len() != num_rows) {
+        return Err(KernelError::invalid_expression(format!(
+            "{op} arguments must have {num_rows} rows"
+        )));
+    }
+
+    let mut rows: Vec<Option<Vec<u8>>> = Vec::with_capacity(num_rows);
+    let mut bitmaps = Vec::with_capacity(inputs.len());
+    for row in 0..num_rows {
+        bitmaps.clear();
+        for input in &inputs {
+            if input.is_valid(row) {
+                bitmaps.push(parse_bitmap_data(input.value(row))?);
+            }
+        }
+        if bitmaps.len() < inputs.len() {
+            rows.push(None);
+            continue;
+        }
+        let Some(folded) = bitmaps.drain(..).reduce(|mut acc, other| {
+            fold(&mut acc, &other);
+            acc
+        }) else {
+            return Err(KernelError::internal_error(format!(
+                "{op} has no arguments after the arity check"
+            )));
+        };
+        rows.push(Some(encode_bitmap_data(&folded)?));
+    }
+    check_binary_total_len(&op, rows.iter().flatten().map(Vec::len))?;
+    Ok(Arc::new(BinaryArray::from_iter(rows)))
+}
+
+/// Checks that the encoded bytes of one result fit in the `i32` offsets of an Arrow Binary array.
+/// The array builder panics past that limit, so the check runs first.
+fn check_binary_total_len(
+    op: impl Display,
+    lengths: impl IntoIterator<Item = usize>,
+) -> KernelResult<()> {
+    lengths
+        .into_iter()
+        .try_fold(0_i32, |total, len| {
+            i32::try_from(len)
+                .ok()
+                .and_then(|len| total.checked_add(len))
+        })
+        .map(|_| ())
+        .ok_or_else(|| {
+            KernelError::invalid_expression(format!(
+                "{op} result exceeds the Binary array limit of {} bytes",
+                i32::MAX
+            ))
+        })
 }
 
 /// Applies `f` to every non-NULL row of a string array, keeping NULLs and the input's string
@@ -2545,6 +2690,220 @@ mod tests {
         assert!(
             matches!(err, KernelError::InvalidExpressionEvaluation(_)),
             "{err}"
+        );
+    }
+
+    // === Bitmap expressions ===
+
+    fn bitmap_bytes(positions: &[u64]) -> Vec<u8> {
+        encode_bitmap_data(&RoaringTreemap::from_iter(positions.iter().copied())).unwrap()
+    }
+
+    /// A BINARY column of `bitmapData` values, with `None` as a NULL row.
+    fn bitmap_column(rows: Vec<Option<Vec<u64>>>) -> ArrayRef {
+        let bytes: Vec<Option<Vec<u8>>> = rows
+            .into_iter()
+            .map(|row| row.map(|positions| bitmap_bytes(&positions)))
+            .collect();
+        Arc::new(BinaryArray::from_iter(bytes))
+    }
+
+    fn evaluate_over_columns(
+        expr: &Expr,
+        columns: Vec<(&str, ArrayRef)>,
+        result_type: Option<&DataType>,
+    ) -> KernelResult<ArrayRef> {
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        evaluate_expression(expr, &batch, result_type)
+    }
+
+    /// Asserts that `result` is an `InvalidExpressionEvaluation` whose message contains `needle`.
+    fn assert_invalid_expression(result: KernelResult<ArrayRef>, needle: &str) {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, KernelError::InvalidExpressionEvaluation(_)),
+            "{err}"
+        );
+        assert!(err.to_string().contains(needle), "{err}");
+    }
+
+    /// Decodes each row of a BINARY `bitmapData` result into its positions, `None` for NULL.
+    fn decode_bitmap_rows(result: &ArrayRef) -> Vec<Option<Vec<u64>>> {
+        result
+            .as_binary::<i32>()
+            .iter()
+            .map(|row| row.map(|bytes| parse_bitmap_data(bytes).unwrap().into_iter().collect()))
+            .collect()
+    }
+
+    #[rstest]
+    #[case::cardinality(
+        UnaryExpressionOp::BitmapCardinality,
+        vec![Some(vec![1, 5, 9]), Some(vec![]), None],
+        vec![Some(3), Some(0), None]
+    )]
+    #[case::max(
+        UnaryExpressionOp::BitmapMax,
+        vec![Some(vec![1, 5, 9]), Some(vec![]), None],
+        vec![Some(9), None, None]
+    )]
+    #[case::max_at_long_max(
+        UnaryExpressionOp::BitmapMax,
+        vec![Some(vec![i64::MAX as u64])],
+        vec![Some(i64::MAX)]
+    )]
+    fn test_bitmap_unary_expressions_compute_per_row(
+        #[case] op: UnaryExpressionOp,
+        #[case] rows: Vec<Option<Vec<u64>>>,
+        #[case] expected: Vec<Option<i64>>,
+        #[values(
+            ArrowDataType::Binary,
+            ArrowDataType::LargeBinary,
+            ArrowDataType::BinaryView
+        )]
+        layout: ArrowDataType,
+    ) {
+        let input = cast(&bitmap_column(rows), &layout).unwrap();
+        let expr = Expr::unary(op, col!("b"));
+        let result =
+            evaluate_over_columns(&expr, vec![("b", input)], Some(&DataType::LONG)).unwrap();
+        assert_eq!(
+            result.as_primitive::<Int64Type>(),
+            &Int64Array::from(expected)
+        );
+    }
+
+    #[rstest]
+    #[case::max(Expr::unary(UnaryExpressionOp::BitmapMax, col!("b")))]
+    #[case::union(Expr::bitmap_union([col!("b")]))]
+    fn test_bitmap_expressions_reject_position_above_long_max(#[case] expr: Expr) {
+        let input = bitmap_column(vec![Some(vec![1u64 << 63])]);
+        let err = evaluate_over_columns(&expr, vec![("b", input)], None).unwrap_err();
+        assert!(matches!(err, KernelError::DeletionVector(_)), "{err}");
+    }
+
+    #[rstest]
+    #[case::union_one_argument(
+        Expr::bitmap_union([col!("a")]),
+        vec![("a", vec![Some(vec![1, 2]), None])],
+        vec![Some(vec![1, 2]), None],
+    )]
+    #[case::union_overlapping_arguments(
+        Expr::bitmap_union([col!("a"), col!("b")]),
+        vec![
+            ("a", vec![Some(vec![1, 5]), Some(vec![]), None]),
+            ("b", vec![Some(vec![5, 9]), Some(vec![3]), Some(vec![4])]),
+        ],
+        vec![Some(vec![1, 5, 9]), Some(vec![3]), None],
+    )]
+    #[case::and_not_three_arguments(
+        Expr::bitmap_and_not([col!("a"), col!("b"), col!("c")]),
+        vec![
+            ("a", vec![Some(vec![1, 2, 3, 4])]),
+            ("b", vec![Some(vec![2])]),
+            ("c", vec![Some(vec![4, 9])]),
+        ],
+        vec![Some(vec![1, 3])],
+    )]
+    #[case::and_not_null_in_later_argument(
+        Expr::bitmap_and_not([col!("a"), col!("b")]),
+        vec![("a", vec![Some(vec![1])]), ("b", vec![None])],
+        vec![None],
+    )]
+    #[case::and_not_null_in_first_argument(
+        Expr::bitmap_and_not([col!("a"), col!("b")]),
+        vec![("a", vec![None]), ("b", vec![Some(vec![1])])],
+        vec![None],
+    )]
+    fn test_bitmap_variadic_expressions_compute_per_row(
+        #[case] expr: Expr,
+        #[case] columns: Vec<(&'static str, Vec<Option<Vec<u64>>>)>,
+        #[case] expected: Vec<Option<Vec<u64>>>,
+        #[values(
+            ArrowDataType::Binary,
+            ArrowDataType::LargeBinary,
+            ArrowDataType::BinaryView
+        )]
+        layout: ArrowDataType,
+    ) {
+        let columns = columns
+            .into_iter()
+            .map(|(name, rows)| (name, cast(&bitmap_column(rows), &layout).unwrap()))
+            .collect();
+        let result = evaluate_over_columns(&expr, columns, Some(&DataType::BINARY)).unwrap();
+        assert_eq!(decode_bitmap_rows(&result), expected);
+    }
+
+    #[rstest]
+    #[case::cardinality(Expr::unary(UnaryExpressionOp::BitmapCardinality, col!("b")))]
+    #[case::max(Expr::unary(UnaryExpressionOp::BitmapMax, col!("b")))]
+    #[case::union(Expr::bitmap_union([col!("b")]))]
+    #[case::and_not(Expr::bitmap_and_not([col!("b"), col!("b")]))]
+    #[case::and_not_null_first(Expr::bitmap_and_not([null_lit(DataType::BINARY), col!("b")]))]
+    #[case::union_null_first(Expr::bitmap_union([null_lit(DataType::BINARY), col!("b")]))]
+    fn test_bitmap_expressions_reject_malformed_bytes(#[case] expr: Expr) {
+        let input = Arc::new(BinaryArray::from_iter([Some(vec![0u8, 0, 0, 0])])) as ArrayRef;
+        let err = evaluate_over_columns(&expr, vec![("b", input)], None).unwrap_err();
+        assert!(matches!(err, KernelError::DeletionVector(_)), "{err}");
+    }
+
+    #[test]
+    fn test_binary_total_len_accepts_total_at_i32_max() {
+        let lengths = [i32::MAX as usize - 1, 1];
+        assert!(check_binary_total_len("BitmapOr", lengths).is_ok());
+    }
+
+    #[rstest]
+    #[case::total_above_i32_max(vec![i32::MAX as usize, 1])]
+    #[case::single_length_above_i32_max(vec![i32::MAX as usize + 1])]
+    fn test_binary_total_len_rejects_total_above_i32_max(#[case] lengths: Vec<usize>) {
+        let err = check_binary_total_len("BitmapOr", lengths).unwrap_err();
+        assert!(
+            matches!(err, KernelError::InvalidExpressionEvaluation(_)),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::cardinality(Expr::unary(UnaryExpressionOp::BitmapCardinality, col!("n")))]
+    #[case::max(Expr::unary(UnaryExpressionOp::BitmapMax, col!("n")))]
+    #[case::union(Expr::bitmap_union([col!("n")]))]
+    #[case::and_not(Expr::bitmap_and_not([col!("n"), lit(1)]))]
+    fn test_bitmap_expressions_reject_non_binary_input(#[case] expr: Expr) {
+        let input = Arc::new(Int32Array::from(vec![1])) as ArrayRef;
+        assert_invalid_expression(
+            evaluate_over_columns(&expr, vec![("n", input)], None),
+            "requires a BINARY input, got Int32",
+        );
+    }
+
+    #[rstest]
+    #[case::cardinality(
+        Expr::unary(UnaryExpressionOp::BitmapCardinality, col!("b")),
+        DataType::STRING
+    )]
+    #[case::max(Expr::unary(UnaryExpressionOp::BitmapMax, col!("b")), DataType::BINARY)]
+    #[case::union(Expr::bitmap_union([col!("b")]), DataType::LONG)]
+    #[case::and_not(Expr::bitmap_and_not([col!("b"), col!("b")]), DataType::STRING)]
+    fn test_bitmap_expressions_reject_wrong_result_type(
+        #[case] expr: Expr,
+        #[case] result_type: DataType,
+    ) {
+        let input = bitmap_column(vec![Some(vec![1])]);
+        assert_invalid_expression(
+            evaluate_over_columns(&expr, vec![("b", input)], Some(&result_type)),
+            "but caller expects",
+        );
+    }
+
+    #[rstest]
+    #[case::union_without_arguments(Expr::bitmap_union(Vec::<Expr>::new()))]
+    #[case::and_not_one_argument(Expr::bitmap_and_not([col!("b")]))]
+    fn test_bitmap_variadic_rejects_too_few_arguments(#[case] expr: Expr) {
+        let input = bitmap_column(vec![Some(vec![1])]);
+        assert_invalid_expression(
+            evaluate_over_columns(&expr, vec![("b", input)], None),
+            "requires at least",
         );
     }
 
