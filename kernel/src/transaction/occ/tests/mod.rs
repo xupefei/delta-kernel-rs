@@ -2,6 +2,7 @@
 //! the partition `DELETED_DATE` that reads and removes `DELETED_FILE`.
 
 mod detect_conflicts;
+mod read_predicate;
 mod real_table;
 mod view_checks;
 mod winner_facts;

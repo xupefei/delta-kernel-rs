@@ -24,6 +24,7 @@
 //!
 //! [`ConflictView`]: crate::transaction::conflict_view::ConflictView
 
+mod read_predicate;
 pub(crate) mod view_checks;
 mod winner_facts;
 mod winner_rules;
@@ -31,6 +32,7 @@ mod winner_rules;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use read_predicate::partition_only_conjuncts;
 pub use view_checks::OccCheck;
 use view_checks::{CHECK, delete_delete, first_occ_conflict, read_append, read_delete, violations};
 pub(crate) use winner_facts::{WinnerDomain, WinnerFacts, read_winner_facts, read_winner_txn_id};
@@ -242,9 +244,10 @@ pub(crate) enum ReadScope {
     WholeTable,
     /// T read files, a predicate or both. `read_delete` loads T's read files from the view.
     Files {
-        /// A filter over the `partition` struct of the winner file changes.
+        /// The conjuncts of T's read predicate that read only partition columns, over the
+        /// `partition` struct of the winner file changes.
         ///
-        /// `None` matches every add.
+        /// `None` matches every add. It is also `None` on an unpartitioned table.
         partition_predicate: Option<PredicateRef>,
     },
     /// T ran no scan, for example a blind append.
@@ -304,7 +307,8 @@ pub(crate) fn scan_winners<'a>(
 
 /// Returns the part of the table that T read, from the facts of T.
 ///
-/// A read predicate counts as a read, with or without read files.
+/// A read predicate counts as a read, with or without read files. Its partition conjuncts select
+/// the winner adds that `read_append` checks.
 fn read_scope(txn: &TxnFacts) -> ReadScope {
     if txn.reads_whole_table() {
         return ReadScope::WholeTable;
@@ -312,8 +316,11 @@ fn read_scope(txn: &TxnFacts) -> ReadScope {
     if !txn.has_read_files() && txn.read_predicate().is_none() {
         return ReadScope::Nothing;
     }
+    let partition_predicate = txn
+        .read_predicate()
+        .and_then(|predicate| partition_only_conjuncts(predicate, txn.logical_partition_schema()));
     ReadScope::Files {
-        partition_predicate: None,
+        partition_predicate,
     }
 }
 
