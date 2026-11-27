@@ -134,6 +134,7 @@ pub(crate) fn detect_conflicts(
     view: &dyn ConflictView,
     ex: &dyn ScopedPlanExecutor,
 ) -> KernelResult<Option<Conflict>> {
+    let txn = view.txn();
     let winners = view.winner_facts();
     let facts = LoserFacts::from_view(view);
     ensure_supported_loser(&facts)?;
@@ -143,7 +144,7 @@ pub(crate) fn detect_conflicts(
     }
     // T merges no domain, so no winner domain is exempt from `DomainConflict`.
     let no_merged_domains = HashSet::new();
-    if let Some(conflict) = first_winner_conflict(winners, &facts, &no_merged_domains) {
+    if let Some(conflict) = first_winner_conflict(winners, txn, &no_merged_domains) {
         return Ok(Some(conflict));
     }
     ensure_no_manifest_commit(winners)?;
@@ -194,10 +195,6 @@ pub(crate) struct LoserFacts {
     pub(crate) rewrites_files: bool,
     /// The domains that T writes, including removal tombstones.
     pub(crate) written_domains: Vec<String>,
-    /// The app IDs whose `txn` version T read.
-    ///
-    /// Include every app ID that T writes in a `txn` action: a writer reads the version first.
-    pub(crate) read_app_ids: Vec<String>,
     pub(crate) read_scope: ReadScope,
 }
 
@@ -218,7 +215,6 @@ impl LoserFacts {
                     .iter()
                     .map(|change| change.domain().to_string()),
             ),
-            read_app_ids: txn.app_ids().to_vec(),
             read_scope,
         }
     }
