@@ -8,6 +8,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+use delta_kernel_derive::{ToSchema, TryFromStructData};
 use url::Url;
 
 use crate::action_reconciliation::file_metadata::{
@@ -20,7 +21,7 @@ use crate::expressions::{
     ArrayData, ColumnName, Expression, MapData, MapToStructOptions, Predicate, Scalar, StructData,
     UnaryExpressionOp, col, column_name, lit, null_lit,
 };
-use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
 use crate::scan::PhysicalPredicate;
 use crate::scan::data_skipping::parsed_stats_skipping_predicate;
 use crate::schema::{
@@ -75,7 +76,18 @@ pub trait ConflictView: sealed::Sealed {
     /// `ex`.
     fn txn_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef>;
 
-    /// One row for each file that T read, with the schema of [`TXN_READ_FILES_SCHEMA`].
+    /// The files that T read after the winners, with the schema of [`TXN_READ_FILES_SCHEMA`]. These
+    /// are the files of T's scans, and each file that a winner adds when it rewrites one of them
+    /// and copies rows. A winner with `noRowsCopied` true adds no file. The relation may hold a
+    /// file more than once. If no winner adds a file, it keeps the rows of T's scans, so a file
+    /// that T lists twice appears twice.
+    ///
+    /// For example, T reads `A`. Winner 1 rewrites `A` into `B` and copies its rows. Winner 2
+    /// updates the deletion vector of `B`. The relation holds `A` and `B`, so winner 2 deletes
+    /// rows of a file that T read.
+    ///
+    /// The relation holds every per-winner set. It equals each of them when no winner adds a path
+    /// again. A path added again can only add read-delete rows, so the check fails closed.
     ///
     /// The relation is empty when T ran no scan. Use [`TxnFacts::reads_whole_table`] and
     /// [`TxnFacts::has_read_files`] to tell "no scan" from "whole table". The first call retains
@@ -149,22 +161,7 @@ impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
     }
 
     fn txn_read_files(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
-        cached(&self.conflict.txn_read_files, || {
-            let files = self
-                .transaction
-                .staged_data_changes
-                .reads
-                .as_ref()
-                .and_then(|reads| reads.files.clone());
-            let plan = match files {
-                Some(files) => PlanBuilder::relation_source(files).project(
-                    Expression::struct_from([col!("file_id")]),
-                    TXN_READ_FILES_SCHEMA.clone(),
-                )?,
-                None => empty_relation(TXN_READ_FILES_SCHEMA.clone())?,
-            };
-            ex.execute_and_retain("txn_read_files", plan.build()?)
-        })
+        cached(&self.conflict.txn_read_files, || self.grown_read_files(ex))
     }
 
     fn file_conflicts(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
@@ -402,7 +399,9 @@ pub static WINNER_COMMITS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "row_id_high_water_mark": LONG,
 };
 
-/// The rows of [`ConflictView::txn_read_files`]: one row for each file that T read.
+/// The rows of [`ConflictView::txn_read_files`]: a row for each file that T read, or that a
+/// winner wrote when it rewrote one of them and copied rows. The relation may hold a file more
+/// than once, as [`ConflictView::txn_read_files`] describes.
 ///
 /// - `file_id`: the `path` of the file's scan row. It is the same value as the `file_id` of the
 ///   staged changes.
@@ -1226,6 +1225,105 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
             )
             .map(Some)
     }
+
+    /// Returns T's read files after the winners, as [`ConflictView::txn_read_files`] describes.
+    ///
+    /// The set starts with T's scan files. Each round runs [`grown_read_files_plan`] on the set of
+    /// the round before. The rounds stop when a round adds no file. The round limit is one more
+    /// than the number of winners, so a bug stops with an error.
+    fn grown_read_files(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
+        let Some(seed) = self
+            .transaction
+            .staged_data_changes
+            .reads
+            .as_ref()
+            .and_then(|reads| reads.files.clone())
+        else {
+            let empty = empty_relation(TXN_READ_FILES_SCHEMA.clone())?;
+            return ex.execute_and_retain("txn_read_files", empty.build()?);
+        };
+        let full = self.full_winner_file_changes(ex)?;
+        let mut current = ex.execute_and_retain(
+            "txn_read_files",
+            file_ids_plan(PlanBuilder::relation_source(seed))?.build()?,
+        )?;
+        // The rounds compare distinct counts. Each round's set contains the previous one, so equal
+        // counts mean equal sets.
+        let mut current_count = distinct_count(ex, &current)?;
+        // A file that winner `u` adds exists only from version `u` on, so only a later winner can
+        // remove it. Winner `u` can't remove its own add, because a remove and an add of one path
+        // form a `dv_update`, and a `dv_update` adds nothing. The final set holds every per-winner
+        // set, and equals them when no winner adds a path again. A path added again can only add
+        // read-delete rows, so the check fails closed.
+        for _ in 0..=self.conflict.winners.commits().len() {
+            let next = ex.execute_and_retain(
+                "txn_read_files",
+                grown_read_files_plan(&full, &current)?.build()?,
+            )?;
+            let next_count = distinct_count(ex, &next)?;
+            if next_count == current_count {
+                return Ok(current);
+            }
+            current = next;
+            current_count = next_count;
+        }
+        Err(KernelError::internal_error(
+            "The read files of T did not reach a fixpoint within the number of winners plus one \
+             rounds",
+        ))
+    }
+}
+
+/// The rows of one round of [`ConflictedTransaction::grown_read_files`]: the files of `current`,
+/// and the files that a winner adds when it rewrites a file of `current` and copies rows.
+///
+/// A rewrite is a remove or a `dv_update` of a file in `current`, from a winner whose
+/// `noRowsCopied` isn't true.
+fn grown_read_files_plan(full: &RelationRef, current: &RelationRef) -> KernelResult<PlanBuilder> {
+    let rewriters = PlanBuilder::relation_source(full.clone())
+        .filter(Predicate::and(
+            removes_file_predicate(),
+            Predicate::distinct(col!("no_rows_copied"), lit(true)),
+        ))?
+        .semi_join(
+            PlanBuilder::relation_source(current.clone()),
+            [column_name!(FILE_ID_NAME)],
+            [column_name!(FILE_ID_NAME)],
+        )?;
+    let added = PlanBuilder::relation_source(full.clone())
+        .filter(Predicate::eq(col!("change_kind"), lit(CHANGE_KIND_ADD)))?
+        .semi_join(rewriters, [column_name!(VERSION)], [column_name!(VERSION)])?;
+    deduplicated_files(PlanBuilder::union_all([
+        PlanBuilder::relation_source(current.clone()),
+        file_ids_plan(added)?,
+    ])?)
+}
+
+/// Projects `files` to the `file_id` column of [`TXN_READ_FILES_SCHEMA`].
+fn file_ids_plan(files: PlanBuilder) -> KernelResult<PlanBuilder> {
+    files.project(
+        Expression::struct_from([col!(FILE_ID_NAME)]),
+        TXN_READ_FILES_SCHEMA.clone(),
+    )
+}
+
+/// Returns `files` with each `file_id` once, with the schema of [`TXN_READ_FILES_SCHEMA`].
+fn deduplicated_files(files: PlanBuilder) -> KernelResult<PlanBuilder> {
+    file_ids_plan(files.aggregate_by([column_name!(FILE_ID_NAME)], |aggs| aggs)?)
+}
+
+/// The row count of a relation, as [`distinct_count`] returns it.
+#[derive(ToSchema, TryFromStructData)]
+struct RowCount {
+    count: i64,
+}
+
+/// Returns the number of distinct `file_id` values of `files`, with one plan run.
+fn distinct_count(ex: &dyn ScopedPlanExecutor, files: &RelationRef) -> KernelResult<i64> {
+    let plan = deduplicated_files(PlanBuilder::relation_source(files.clone()))?
+        .aggregate_ungrouped(|aggs| aggs.count_star())?
+        .build()?;
+    Ok(ex.execute_plan_into::<RowCount>(plan)?.count)
 }
 
 /// Returns the rows that each winner `dv_update` restores, with `dataChange` set, as one bitmap for
