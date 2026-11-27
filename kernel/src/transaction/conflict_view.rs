@@ -1570,6 +1570,8 @@ mod tests {
     use roaring::RoaringTreemap;
     use tempfile::TempDir;
 
+    mod scenarios;
+
     /// The winning commits of the first test table. Version 1 has `commitInfo`, domain and `txn`
     /// actions. Version 2 has `protocol` and `metaData` actions and no `commitInfo`.
     fn winner_actions() -> Vec<(Version, Vec<Value>)> {

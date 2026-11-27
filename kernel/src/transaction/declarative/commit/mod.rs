@@ -637,6 +637,22 @@ pub(super) struct CommitOutcome {
     pub(super) committer_duration: Duration,
 }
 
+#[cfg(test)]
+impl CommitOutcome {
+    /// An outcome with no commit tags and no file changes. Tests use it to reach a conflict
+    /// without a commit.
+    pub(super) fn without_changes() -> Self {
+        Self {
+            commit_info: CommitInfo::default(),
+            dm_changes: Vec::new(),
+            file_stats: FileStatsDelta::default(),
+            num_dv_updates: 0,
+            prepare_duration: Duration::ZERO,
+            committer_duration: Duration::ZERO,
+        }
+    }
+}
+
 /// The number and the total size of the files of one kind in a commit, read from one aggregate.
 #[derive(ToSchema, TryFromStructData)]
 struct FileTotals {

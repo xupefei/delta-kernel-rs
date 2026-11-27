@@ -5,6 +5,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use url::Url;
 
+use super::commit::CommitOutcome;
 use super::lookup::STAGED_FILE_LOOKUP_SCHEMA;
 use super::precommit::StagedInputs;
 use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
@@ -26,7 +27,8 @@ use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{
-    Declarative, FILE_ID_SCHEMA, Imperative, Transaction, UpdateTable, UpdateTableOperation,
+    CommitResult, ConflictedTransaction, Declarative, FILE_ID_SCHEMA, Imperative, Transaction,
+    UpdateTable, UpdateTableOperation,
 };
 use crate::{
     Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result, Version,
@@ -690,4 +692,30 @@ impl Committer for ConflictCommitter {
     ) -> KernelResult<()> {
         Ok(())
     }
+}
+
+/// Builds the conflict state of `txn` at `conflict_version`, with the conflict handling of
+/// `commit_declarative`. The winners must already be in the log, and `lookup` is T's file lookup.
+/// No commit tags are passed, so `TxnFacts::commit_tags` is empty.
+///
+/// `commit_declarative` rejects staged row deletes before it writes. This helper skips the commit,
+/// so a test can reach a conflict that stages row deletes.
+pub(in crate::transaction) fn conflict_without_commit(
+    txn: Transaction<UpdateTable, Declarative>,
+    engine: &dyn Engine,
+    executor: &dyn ScopedPlanExecutor,
+    lookup: &RelationRef,
+    conflict_version: Version,
+) -> Result<ConflictedTransaction<UpdateTable, Declarative>> {
+    let result = txn.resolve_conflict(
+        engine,
+        executor,
+        conflict_version,
+        &CommitOutcome::without_changes(),
+        Some(lookup),
+    )?;
+    let CommitResult::Conflicted(conflicted) = result else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+    Ok(conflicted)
 }
