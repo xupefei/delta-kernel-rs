@@ -7,28 +7,34 @@
 //! newer snapshot is a new transaction, with a new `txnId`. Some scenarios build a new transaction
 //! that stages the relations of an earlier one.
 
+use ::test_utils::add_commit;
+use futures::executor::block_on;
 use rstest::rstest;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use url::Url;
 
 use super::test_utils::{
     assert_no_version_written, commit_actions, create_test_table, create_test_table_with,
     declarative_append, declarative_append_with, deleted_rows, imperative_append, inline_dv,
-    removes_ref, stage_add, stage_new_dv, stage_scan_rows,
+    removes_ref, stage_add, stage_deleted_rows, stage_new_dv, stage_scan_rows,
 };
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
 };
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
+use crate::object_store::local::LocalFileSystem;
 use crate::plans::RelationRef;
 use crate::schema::schema_ref;
 use crate::snapshot::Snapshot;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{CommitFailure, CommitResult, Declarative, Transaction, UpdateTable};
-use crate::unit_test_utils::assert_result_error_with_message;
-use crate::{Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result};
+use crate::unit_test_utils::{assert_result_error_with_message, copy_test_table};
+use crate::{
+    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result, Version,
+};
 
 /// A committer that implements only `commit`. Its declarative commits use the trait's default
 /// `commit_declarative`.
@@ -119,15 +125,57 @@ fn add_file_f(url: &Url, engine: &SyncEngine, executor: &ScopedSyncPlanExecutor)
 /// Creates the base table at version 2. Version 1 adds `f`, and version 2 gives `f` the deletion
 /// vector {2}.
 fn base_table(engine: &SyncEngine, executor: &ScopedSyncPlanExecutor) -> Result<(Url, TempDir)> {
-    let (url, dir) = create_test_table(&[
+    base_table_with(&[], engine, executor)
+}
+
+/// Like [`base_table`], with the table properties `extra` added.
+fn base_table_with(
+    extra: &[(&str, &str)],
+    engine: &SyncEngine,
+    executor: &ScopedSyncPlanExecutor,
+) -> Result<(Url, TempDir)> {
+    let mut properties = vec![
         ("delta.enableDeletionVectors", "true"),
         ("delta.enableRowTracking", "true"),
-    ])?;
+    ];
+    properties.extend_from_slice(extra);
+    let (url, dir) = create_test_table(&properties)?;
     add_file_f(&url, engine, executor)?;
     commit_f_deletion_vector(&url, engine, executor, &[2])?;
 
     assert_eq!(deleted_rows(&url, engine, "f")?, vec![2]);
     Ok((url, dir))
+}
+
+/// Writes a metadata commit at `version` of the table at `url`. It copies the metadata of version
+/// 0 and sets the configuration `properties`. Kernel rejects these properties in an ALTER TABLE, so
+/// the commit is written directly.
+fn write_table_properties(url: &Url, version: Version, properties: &[(&str, &str)]) -> Result<()> {
+    let mut metadata = commit_actions(url, 0, "metaData")?
+        .into_iter()
+        .next()
+        .ok_or_else(|| KernelError::generic("Version 0 has no metaData action"))?;
+    for (key, value) in properties {
+        metadata["configuration"][*key] = json!(value);
+    }
+    let store = LocalFileSystem::new();
+    let body = json!({"metaData": metadata}).to_string();
+    block_on(add_commit(url.as_str(), &store, version, body))
+        .map_err(|e| KernelError::generic(e.to_string()))?;
+    Ok(())
+}
+
+/// Starts a transaction on the latest snapshot of the table at `url`, and stages the deletion of
+/// rows 5 and 7 of `f`.
+fn stage_row_deletes_of_f(
+    url: &Url,
+    engine: &SyncEngine,
+    executor: &ScopedSyncPlanExecutor,
+) -> Result<Transaction<UpdateTable, Declarative>> {
+    let mut txn = declarative_append(url, engine)?;
+    txn.ack_row_tracking_preservation();
+    txn.delete_rows_ref(stage_deleted_rows(executor, "f", &[5, 7])?);
+    Ok(txn)
 }
 
 #[test]
@@ -403,4 +451,170 @@ fn rejected_commit_fails_with_its_error_and_writes_nothing(
 
     assert_result_error_with_message(txn.commit_declarative(&engine, &executor), message);
     assert_no_version_written(&url, next_version)
+}
+
+#[test]
+fn row_deletes_merge_into_the_deletion_vector_and_keep_the_row_ids_of_the_file() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let before = add_of(&url, 2, "f")?;
+
+    stage_row_deletes_of_f(&url, &engine, &executor)?
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 5, 7]);
+    let removes = commit_actions(&url, 3, "remove")?;
+    assert_eq!(removes.len(), 1);
+    assert_eq!(removes[0]["path"], "f");
+    let adds = commit_actions(&url, 3, "add")?;
+    assert_eq!(adds.len(), 1);
+    assert_eq!(adds[0]["path"], "f");
+
+    let after = add_of(&url, 3, "f")?;
+    assert_eq!(after["baseRowId"], before["baseRowId"]);
+    assert_eq!(
+        after["defaultRowCommitVersion"],
+        before["defaultRowCommitVersion"]
+    );
+    let stats = after["stats"]
+        .as_str()
+        .ok_or_else(|| KernelError::generic("The add has no stats string"))?;
+    let stats: Value =
+        serde_json::from_str(stats).map_err(|e| KernelError::generic(e.to_string()))?;
+    assert_eq!(stats["tightBounds"], false);
+    Ok(())
+}
+
+/// A row delete of a row that is already deleted fails with `Overlap`, and writes nothing. The
+/// deletion vector of `f` is {2, 5, 8} in the first case, and {2, 5} after a winner in the second.
+#[rstest]
+#[case::deletion_vector_already_deletes_the_row(&[2, 5, 8], false)]
+#[case::winner_deletes_the_row_after_t_reads(&[2, 5], true)]
+fn row_delete_of_a_deleted_row_fails_with_overlap_and_writes_nothing(
+    #[case] deleted_before_retry: &[u64],
+    #[case] t_reads_before_winner: bool,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let stale = if t_reads_before_winner {
+        Some(stage_row_deletes_of_f(&url, &engine, &executor)?)
+    } else {
+        None
+    };
+    commit_f_deletion_vector(&url, &engine, &executor, deleted_before_retry)?;
+    if let Some(stale) = stale {
+        let CommitResult::Conflicted(_) = stale.commit_declarative(&engine, &executor)? else {
+            return Err(KernelError::generic("Expected a conflicted commit").into());
+        };
+    }
+
+    let txn = stage_row_deletes_of_f(&url, &engine, &executor)?;
+    let CommitResult::Failed(failure) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a failed commit").into());
+    };
+    assert_eq!(
+        failure,
+        CommitFailure::Overlap {
+            file_id: "f".to_string()
+        }
+    );
+    assert_eq!(deleted_rows(&url, &engine, "f")?, deleted_before_retry);
+    assert_no_version_written(&url, 4)
+}
+
+#[test]
+fn row_deletes_extend_a_small_deletion_vector_written_by_another_engine() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = copy_test_table("table-with-dv-small")?;
+    let file = "part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet";
+    assert_eq!(deleted_rows(&url, &engine, file)?, vec![0, 9]);
+
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.delete_rows_ref(stage_deleted_rows(&executor, file, &[3])?);
+    txn.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(deleted_rows(&url, &engine, file)?, vec![0, 3, 9]);
+    Ok(())
+}
+
+#[test]
+fn row_deletes_merge_into_the_deletion_vector_of_a_column_mapped_table() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table_with(&[("delta.columnMapping.mode", "name")], &engine, &executor)?;
+
+    stage_row_deletes_of_f(&url, &engine, &executor)?
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 5, 7]);
+    Ok(())
+}
+
+#[test]
+fn merged_deletion_vector_file_sits_under_the_random_prefix_of_the_table() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    // Kernel rejects these properties on create and in an ALTER TABLE, so version 3 sets them.
+    write_table_properties(
+        &url,
+        3,
+        &[
+            ("delta.randomizeFilePrefixes", "true"),
+            ("delta.randomPrefixLength", "3"),
+        ],
+    )?;
+
+    stage_row_deletes_of_f(&url, &engine, &executor)?
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let add = add_of(&url, 4, "f")?;
+    let descriptor: DeletionVectorDescriptor =
+        serde_json::from_value(add["deletionVector"].clone())
+            .map_err(|e| KernelError::generic(e.to_string()))?;
+    let table_dir = url
+        .to_file_path()
+        .map_err(|_| KernelError::generic("Table URL is not a file URL"))?;
+    let prefix = &descriptor.path_or_inline_dv[..3];
+    let dv_file = descriptor
+        .absolute_path(&url)?
+        .ok_or_else(|| KernelError::generic("The descriptor has no path"))?
+        .to_file_path()
+        .map_err(|_| KernelError::generic("Deletion vector path is not a file URL"))?;
+    assert_eq!(dv_file.parent(), Some(table_dir.join(prefix).as_path()));
+    assert!(dv_file.is_file());
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 5, 7]);
+    Ok(())
+}
+
+/// A winner changes the deletion vector of `f` after T reads it. A new transaction on the latest
+/// snapshot still commits the row delete of `f`. A deletion vector update of `f` with the same read
+/// fails with `CannotRebase`, as
+/// `restoring_a_row_after_a_winner_deletes_another_fails_a_rebuilt_transaction_with_cannot_rebase`
+/// shows. A merged row delete stages no read deletion vector, so the rebase check has nothing to
+/// compare.
+#[test]
+fn row_delete_of_a_file_that_a_winner_changed_commits_on_the_rebuilt_transaction() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let stale = stage_row_deletes_of_f(&url, &engine, &executor)?;
+    commit_f_deletion_vector(&url, &engine, &executor, &[2, 3])?;
+    let CommitResult::Conflicted(_) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    stage_row_deletes_of_f(&url, &engine, &executor)?
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 3, 5, 7]);
+    Ok(())
 }

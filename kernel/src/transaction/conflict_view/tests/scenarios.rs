@@ -19,17 +19,15 @@ use crate::arrow::datatypes::{
 };
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::parquet::arrow::ArrowWriter;
-use crate::plans::ir::nodes::{DynamicScan, FileType};
-use crate::schema::{MetadataColumnSpec, StructField, schema_ref};
-use crate::transaction::declarative::DELETE_ROWS_CHANGE;
-use crate::transaction::declarative::lookup::STAGED_FILE_LOOKUP_SCHEMA;
+use crate::schema::schema_ref;
+use crate::transaction::FILE_ID_SCHEMA;
+use crate::transaction::conflict_view::test_utils::{changed_rows_of_file, execute_batches, longs};
 use crate::transaction::declarative::test_utils::{
-    conflict_without_commit, create_test_table, declarative_append, stage_add, stage_new_dv,
+    create_test_table, declarative_append, stage_add, stage_deleted_rows, stage_new_dv,
     stage_removes, stage_scan_rows,
 };
 use crate::transaction::occ::view_checks::read_delete;
 use crate::transaction::occ::{Conflict, ConflictKind, OccCheck, WinnerRule, detect_conflicts};
-use crate::transaction::{DELETE_ROWS_SCHEMA, FILE_ID_SCHEMA};
 use crate::unit_test_utils::metadata_action;
 
 /// The version of the first winner's conflict. T reads version 2.
@@ -236,22 +234,16 @@ fn base_table(engine: &SyncEngine, executor: &ScopedSyncPlanExecutor) -> Result<
 }
 
 /// Stages T on the table at `url`. T deletes rows 5 and 7 of `f`, and reads `id IN (5, 7)` from
-/// `f`. It also removes `g` when `removes_g`. Returns T and its file lookup.
+/// `f`. It also removes `g` when `removes_g`.
 fn stage_t(
     url: &Url,
     engine: &SyncEngine,
     executor: &ScopedSyncPlanExecutor,
     removes_g: bool,
-) -> Result<(Transaction<UpdateTable, Declarative>, RelationRef)> {
-    let deleted = encode_bitmap_data(&RoaringTreemap::from_iter([5, 7]))?;
+) -> Result<Transaction<UpdateTable, Declarative>> {
     let mut txn = declarative_append(url, engine)?;
-
-    let delete_rows = PlanBuilder::values(
-        DELETE_ROWS_SCHEMA.clone(),
-        vec![vec!["f".into(), Scalar::Binary(deleted.clone())]],
-    )?
-    .build()?;
-    txn.delete_rows_ref(executor.execute_and_retain("delete_rows", delete_rows)?);
+    txn.ack_row_tracking_preservation();
+    txn.delete_rows_ref(stage_deleted_rows(executor, "f", &[5, 7])?);
 
     let read_files =
         PlanBuilder::values(FILE_ID_SCHEMA.clone(), vec![vec!["f".into()]])?.build()?;
@@ -265,39 +257,25 @@ fn stage_t(
         whole_table: false,
         partition_value_options: MapToStructOptions::default(),
     });
-
-    let mut lookup_rows = vec![lookup_row(vec![
-        ("file_id", "f".into()),
-        ("change", DELETE_ROWS_CHANGE.into()),
-        ("deleted", Scalar::Binary(deleted)),
-        ("fail_on_overlap", true.into()),
-    ])];
     if removes_g {
         stage_removes(&mut txn, executor, &["g"])?;
-        lookup_rows.push(lookup_row(vec![
-            ("file_id", "g".into()),
-            ("change", "remove".into()),
-        ]));
     }
-    let lookup = executor.execute_and_retain(
-        "lookup",
-        PlanBuilder::values(STAGED_FILE_LOOKUP_SCHEMA.clone(), lookup_rows)?.build()?,
-    )?;
-    Ok((txn, lookup))
+    Ok(txn)
 }
 
 /// Builds T's conflict state for `spec` on the table at `url`.
 ///
-/// T reads version 2, so the winners must be written after T is staged.
+/// T reads version 2, so the winners are written after T is staged and before T commits. The
+/// commit attempts version 3, which the first winner has taken, so the commit conflicts.
 fn conflict_for(
     url: &Url,
     engine: &SyncEngine,
     executor: &ScopedSyncPlanExecutor,
     spec: &Spec,
 ) -> Result<ConflictedTransaction<UpdateTable, Declarative>> {
-    let (txn, lookup) = stage_t(url, engine, executor, spec.t_removes_g)?;
+    let txn = stage_t(url, engine, executor, spec.t_removes_g)?;
     write_winners(url, &spec.winners);
-    conflict_without_commit(txn, engine, executor, &lookup, CONFLICT_VERSION)
+    into_conflicted(txn.commit_declarative(engine, executor)?)
 }
 
 /// Checks each view of `conflicted` against the rows of `spec`.
@@ -369,10 +347,7 @@ fn winner_delete_rows_select_dynamic_scan_rows_by_row_index() -> Result<()> {
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
     let (url, dir) = base_table(&engine, &executor)?;
-    let file = dir.path().join("f");
-    write_ids(&file)?;
-    let size = i64::try_from(std::fs::metadata(&file).map_err(KernelError::from)?.len())
-        .map_err(|e| KernelError::generic(e.to_string()))?;
+    write_ids(&dir.path().join("f"))?;
     let conflicted = conflict_for(
         &url,
         &engine,
@@ -380,57 +355,56 @@ fn winner_delete_rows_select_dynamic_scan_rows_by_row_index() -> Result<()> {
         &scenario_spec(Scenario::DeletesInTwoFiles)?,
     )?;
 
-    let winner_deletes = PlanBuilder::relation_source(conflicted.winner_row_changes(&executor)?)
-        .filter(Predicate::eq(col!("change"), lit("delete")))?
-        .project(
-            Expression::struct_from([col!("file_id"), col!("row_index")]),
-            schema_ref! { not_null "file_id": STRING, nullable "row_index": LONG },
-        )?;
-
-    let file_schema = schema_ref! {
-        not_null "path": STRING,
-        not_null "file_id": STRING,
-        not_null "size": LONG,
-        not_null "filemod": LONG,
-    };
-    let scan_schema = schema_ref! {
-        nullable "id": LONG,
-        not_null "file_id": STRING,
-        (StructField::create_metadata_column("row_index", MetadataColumnSpec::RowIndex)),
-    };
-    let scan = DynamicScan::try_new(
-        &file_schema,
-        scan_schema,
-        FileType::Parquet,
-        url,
-        ["file_id"],
-        column_name!("path"),
-        column_name!("size"),
-        column_name!("filemod"),
-        None,
-    )?;
-    let plan = PlanBuilder::values(
-        file_schema,
-        vec![vec!["f".into(), "f".into(), size.into(), 0i64.into()]],
-    )?
-    .dynamic_scan(scan)?
-    .semi_join(
-        winner_deletes,
-        [column_name!("file_id"), column_name!("row_index")],
-        [column_name!("file_id"), column_name!("row_index")],
-    )?
-    .build()?;
-
-    let mut deleted = Vec::new();
-    for batch in execute_batches(&executor, plan)? {
-        deleted.extend(
-            longs(&batch, "id")
-                .into_iter()
-                .zip(longs(&batch, "row_index")),
-        );
-    }
-    deleted.sort();
+    let deleted = changed_rows_of_file(&conflicted, &executor, &url, "f", None)?;
     assert_eq!(deleted, vec![(Some(3), Some(3)), (Some(8), Some(8))]);
+    Ok(())
+}
+
+#[test]
+fn changed_rows_of_file_keep_the_rows_that_match_the_predicate() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, dir) = base_table(&engine, &executor)?;
+    write_ids(&dir.path().join("f"))?;
+    let conflicted = conflict_for(
+        &url,
+        &engine,
+        &executor,
+        &scenario_spec(Scenario::DeletesInTwoFiles)?,
+    )?;
+
+    let predicate = Predicate::eq(col!("id"), lit(8i64));
+    let changed = changed_rows_of_file(&conflicted, &executor, &url, "f", Some(predicate))?;
+    assert_eq!(changed, vec![(Some(8), Some(8))]);
+    Ok(())
+}
+
+/// A conflicting row delete commits through `commit_declarative`, and `file_conflicts` reports the
+/// winner's change to `f`.
+#[rstest]
+#[case::winner_deletes_other_rows(Scenario::DeletesInTwoFiles)]
+#[case::winner_deletes_a_staged_row(Scenario::OverlapsTheDelete)]
+fn row_delete_commit_reports_the_winner_change_in_file_conflicts(
+    #[case] scenario: Scenario,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let spec = scenario_spec(scenario)?;
+    let txn = stage_t(&url, &engine, &executor, spec.t_removes_g)?;
+    write_winners(&url, &spec.winners);
+
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    assert_eq!(conflicted.conflict_version(), CONFLICT_VERSION);
+    let file_conflicts = conflicted.file_conflicts(&executor)?;
+    assert_eq!(
+        read_file_conflicts(
+            &executor,
+            PlanBuilder::relation_source(file_conflicts).build()?
+        )?,
+        spec.file_conflicts
+    );
     Ok(())
 }
 
@@ -472,14 +446,14 @@ fn metadata_winner_reports_a_metadata_conflict() -> Result<()> {
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
     let (url, _dir) = base_table(&engine, &executor)?;
-    let (txn, lookup) = stage_t(&url, &engine, &executor, false)?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
     let metadata = metadata_action("test-table", &schema_ref! { nullable "id": LONG }, 0);
     let metadata = serde_json::to_value(metadata).unwrap();
     write_winners(
         &url,
         &[(CONFLICT_VERSION, vec![commit_info(None), metadata])],
     );
-    let conflicted = conflict_without_commit(txn, &engine, &executor, &lookup, CONFLICT_VERSION)?;
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
     let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
     let expected = (
         CONFLICT_VERSION,
@@ -498,7 +472,7 @@ fn blind_append_winner_under_write_serializable_gives_no_conflict() -> Result<()
     let (url, _dir) = base_table(&engine, &executor)?;
     // The base table ends at version 2, so the isolation level is set at version 3.
     write_isolation_level(&url, 3, Some("WriteSerializable"))?;
-    let (txn, lookup) = stage_t(&url, &engine, &executor, false)?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
     let conflict_version = 4;
     let blind_append = json!({"commitInfo": {"operation": "WRITE", "isBlindAppend": true}});
     write_winners(
@@ -508,8 +482,73 @@ fn blind_append_winner_under_write_serializable_gives_no_conflict() -> Result<()
             vec![blind_append, add_json("h", None, true)],
         )],
     );
-    let conflicted = conflict_without_commit(txn, &engine, &executor, &lookup, conflict_version)?;
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
     assert_eq!(detect_conflicts(&conflicted, &executor)?, None);
+    Ok(())
+}
+
+/// The actions of a winner that removes `g` and adds it with a deletion vector that can't load.
+/// The inline vector declares one row, but its bitmap holds two, so loading it fails.
+fn winner_with_unreadable_dv() -> Result<Vec<Value>> {
+    let valid = inline_dv(&[0, 1])?;
+    let unreadable = DeletionVectorDescriptor::try_new(
+        DeletionVectorStorageType::Inline,
+        valid.path_or_inline_dv,
+        None,
+        valid.size_in_bytes,
+        1,
+    )?;
+    Ok(vec![
+        commit_info(None),
+        remove_json("g", None, true),
+        add_json("g", Some(&unreadable), true),
+    ])
+}
+
+/// The metadata rule reports a conflict at winner 3 before winner 4's deletion vector is read.
+#[test]
+fn metadata_conflict_comes_before_an_unreadable_winner_file() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
+    let metadata = metadata_action("test-table", &schema_ref! { nullable "id": LONG }, 0);
+    let metadata = serde_json::to_value(metadata).unwrap();
+    write_winners(
+        &url,
+        &[
+            (CONFLICT_VERSION, vec![commit_info(None), metadata]),
+            (CONFLICT_VERSION + 1, winner_with_unreadable_dv()?),
+        ],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
+    let expected = (
+        CONFLICT_VERSION,
+        Some("WRITE".to_string()),
+        ConflictKind::Winner(WinnerRule::MetadataChanged),
+    );
+    assert_eq!(detected, Some(expected));
+    Ok(())
+}
+
+/// Under SnapshotIsolation, `detect_conflicts` returns `Unsupported` before it reads the winner's
+/// deletion vector.
+#[test]
+fn snapshot_isolation_is_unsupported_before_an_unreadable_winner_file() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    // The base table ends at version 2, so the isolation level is set at version 3.
+    write_isolation_level(&url, 3, Some("SnapshotIsolation"))?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
+    write_winners(&url, &[(4, winner_with_unreadable_dv()?)]);
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let err = detect_conflicts(&conflicted, &executor).unwrap_err();
+    assert!(
+        matches!(err.without_backtrace(), KernelError::Unsupported(_)),
+        "unexpected error: {err}"
+    );
     Ok(())
 }
 
@@ -546,9 +585,9 @@ fn read_files_grow_when_a_winner_rewrites_a_read_file_and_copies_rows() -> Resul
         add_with_stats("h", stats_for("id", 0, 4), true),
     ];
     let winners = [(3, rewrite), (4, dv_delete_winner("h", None, &[1], false)?)];
-    let (txn, lookup) = stage_t(&url, &engine, &executor, false)?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
     write_winners(&url, &winners);
-    let conflicted = conflict_without_commit(txn, &engine, &executor, &lookup, CONFLICT_VERSION)?;
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
 
     let mut read_files = file_ids(&executor, conflicted.txn_read_files(&executor)?)?;
     read_files.sort();
@@ -607,9 +646,9 @@ fn read_files_grow_through_a_rewrite_unless_it_copies_no_rows(
     rewrite.push(remove_json("g", None, true));
     rewrite.push(add_json("g", Some(&inline_dv(&[0])?), true));
     let winners = [(3, rewrite), (4, dv_delete_winner("h", None, &[1], false)?)];
-    let (txn, lookup) = stage_t(&url, &engine, &executor, false)?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
     write_winners(&url, &winners);
-    let conflicted = conflict_without_commit(txn, &engine, &executor, &lookup, CONFLICT_VERSION)?;
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
 
     let mut read_files = file_ids(&executor, conflicted.txn_read_files(&executor)?)?;
     read_files.sort();
@@ -645,9 +684,9 @@ fn read_files_grow_through_a_chain_of_rewrites() -> Result<()> {
         ),
         (5, dv_delete_winner("k", None, &[1], false)?),
     ];
-    let (txn, lookup) = stage_t(&url, &engine, &executor, false)?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
     write_winners(&url, &winners);
-    let conflicted = conflict_without_commit(txn, &engine, &executor, &lookup, CONFLICT_VERSION)?;
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
 
     let mut read_files = file_ids(&executor, conflicted.txn_read_files(&executor)?)?;
     read_files.sort();

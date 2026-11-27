@@ -3,7 +3,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::executor::block_on;
-use roaring::RoaringTreemap;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -11,7 +10,6 @@ use test_utils::add_commit;
 use url::Url;
 
 use super::*;
-use crate::actions::deletion_vector::encode_bitmap_data;
 use crate::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
 };
@@ -31,7 +29,8 @@ use crate::transaction::declarative::test_utils::{
     ConflictCommitter, assert_no_version_written, commit_actions, create_test_table,
     create_test_table_with, declarative_append, declarative_append_with, deleted_rows,
     dv_descriptor, imperative_append, inline_dv, lookup_row_values, retain_lookup_relation,
-    stage_add, stage_add_row, stage_new_dv, stage_new_dv_batches, stage_removes, stage_scan_rows,
+    stage_add, stage_add_row, stage_deleted_rows, stage_new_dv, stage_new_dv_batches,
+    stage_removes, stage_scan_rows,
 };
 use crate::transaction::{
     CommitFailure, CommittedTransaction, DELETE_ROWS_SCHEMA, ExecutionMode, FILE_ID_SCHEMA, Reads,
@@ -3165,22 +3164,6 @@ fn dv_update_rows_are_checked_in_every_batch(
         }
     }
     Ok(())
-}
-
-/// Stages a `delete_rows_ref` relation of one row: the positions `rows` of `file_id`.
-fn stage_deleted_rows(
-    executor: &dyn ScopedPlanExecutor,
-    file_id: &str,
-    rows: &[u64],
-) -> KernelResult<RelationRef> {
-    let bitmap: RoaringTreemap = rows.iter().copied().collect();
-    let deleted = Scalar::Binary(encode_bitmap_data(&bitmap)?);
-    let plan = PlanBuilder::values(
-        DELETE_ROWS_SCHEMA.clone(),
-        vec![vec![file_id.into(), deleted]],
-    )?
-    .build()?;
-    executor.execute_and_retain("deletes", plan)
 }
 
 /// Commits a deletion vector of `rows` for `a.parquet`, which the table of `dv_table_with_a_file`

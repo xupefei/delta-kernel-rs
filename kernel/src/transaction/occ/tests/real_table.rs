@@ -13,11 +13,10 @@ use crate::scan::state::ScanFile as ScanStateFile;
 use crate::table_features::ColumnMappingMode;
 use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
-use crate::transaction::declarative::lookup::STAGED_FILE_LOOKUP_SCHEMA;
-use crate::transaction::declarative::test_utils::{conflict_without_commit, stage_removes};
+use crate::transaction::declarative::test_utils::stage_removes;
 use crate::transaction::occ::ConflictKind::Occ;
 use crate::transaction::occ::detect_conflicts;
-use crate::transaction::{Declarative, FILE_ID_SCHEMA, Reads, UpdateTableOperation};
+use crate::transaction::{CommitResult, Declarative, FILE_ID_SCHEMA, Reads, UpdateTableOperation};
 use crate::unit_test_utils::{copy_test_table, nullable_add_file, one_record_stats};
 use crate::{Snapshot, SnapshotRef};
 
@@ -153,6 +152,7 @@ fn detect_in_table(
         .update_table(operation, "Test/1.0", data_change)
         .with_execution_mode::<Declarative>()
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    txn.ack_row_tracking_preservation();
 
     let read_files = PlanBuilder::values(
         FILE_ID_SCHEMA.clone(),
@@ -167,26 +167,10 @@ fn detect_in_table(
     });
     stage_removes(&mut txn, &executor, files)?;
 
-    let lookup_rows = Vec::from_iter(files.iter().map(|&path| lookup_row(path)));
-    let lookup = executor.execute_and_retain(
-        "lookup",
-        PlanBuilder::values(STAGED_FILE_LOOKUP_SCHEMA.clone(), lookup_rows)?.build()?,
-    )?;
-    let conflicted = conflict_without_commit(txn, &engine, &executor, &lookup, read_version + 1)?;
+    let CommitResult::Conflicted(conflicted) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(crate::KernelError::generic("Expected a conflicted commit").into());
+    };
     Ok(detect_conflicts(&conflicted, &executor)?)
-}
-
-/// A staged-file lookup row that removes `path`.
-fn lookup_row(path: &str) -> Vec<Scalar> {
-    STAGED_FILE_LOOKUP_SCHEMA
-        .fields()
-        .map(|field| match field.name().as_str() {
-            "file_id" => path.into(),
-            "change" => "remove".into(),
-            "live_adds" => Scalar::Long(1),
-            _ => Scalar::Null(field.data_type().clone()),
-        })
-        .collect()
 }
 
 // === Kernel-written winners ===

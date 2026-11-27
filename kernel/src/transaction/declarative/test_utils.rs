@@ -6,7 +6,6 @@ use serde_json::Value;
 use tempfile::TempDir;
 use url::Url;
 
-use super::commit::CommitOutcome;
 use super::lookup::STAGED_FILE_LOOKUP_SCHEMA;
 use super::precommit::StagedInputs;
 use crate::actions::deletion_vector::{
@@ -30,8 +29,8 @@ use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{
-    CommitResult, ConflictedTransaction, Declarative, FILE_ID_SCHEMA, Imperative, Transaction,
-    UpdateTable, UpdateTableOperation,
+    DELETE_ROWS_SCHEMA, Declarative, FILE_ID_SCHEMA, Imperative, Transaction, UpdateTable,
+    UpdateTableOperation,
 };
 use crate::{
     Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result, Version,
@@ -485,6 +484,20 @@ pub(in crate::transaction) fn stage_removes(
     Ok(())
 }
 
+/// Stages a `delete_rows_ref` relation of one row: the positions `rows` of `file_id`.
+pub(in crate::transaction) fn stage_deleted_rows(
+    executor: &dyn ScopedPlanExecutor,
+    file_id: &str,
+    rows: &[u64],
+) -> KernelResult<RelationRef> {
+    let plan = PlanBuilder::values(
+        DELETE_ROWS_SCHEMA.clone(),
+        vec![vec![file_id.into(), bitmap_scalar(rows)?]],
+    )?
+    .build()?;
+    executor.execute_and_retain("deletes", plan)
+}
+
 /// A deletion vector with the inline `path_or_inline_dv` and `cardinality` deleted rows.
 pub(super) fn dv_descriptor(
     path_or_inline_dv: &str,
@@ -715,30 +728,4 @@ pub(in crate::transaction) fn deleted_rows(
         .find(|file| file.path == path)
         .ok_or_else(|| KernelError::generic(format!("The snapshot has no file {path}")))?;
     Ok(file.dv_info.get_row_indexes(engine, url)?.unwrap_or_default())
-}
-
-/// Builds the conflict state of `txn` at `conflict_version`, with the conflict handling of
-/// `commit_declarative`. The winners must already be in the log, and `lookup` is T's file lookup.
-/// No commit tags are passed, so `TxnFacts::commit_tags` is empty.
-///
-/// This helper skips the commit, so a test can reach a conflict that stages row deletes without
-/// merging them.
-pub(in crate::transaction) fn conflict_without_commit(
-    txn: Transaction<UpdateTable, Declarative>,
-    engine: &dyn Engine,
-    executor: &dyn ScopedPlanExecutor,
-    lookup: &RelationRef,
-    conflict_version: Version,
-) -> Result<ConflictedTransaction<UpdateTable, Declarative>> {
-    let result = txn.resolve_conflict(
-        engine,
-        executor,
-        conflict_version,
-        &CommitOutcome::without_changes(),
-        Some(lookup),
-    )?;
-    let CommitResult::Conflicted(conflicted) = result else {
-        return Err(KernelError::generic("Expected a conflicted commit").into());
-    };
-    Ok(conflicted)
 }

@@ -1651,6 +1651,9 @@ fn overlap_expr() -> Expression {
 }
 
 #[cfg(test)]
+pub(crate) mod test_utils;
+
+#[cfg(test)]
 mod tests {
     use ::test_utils::add_commit;
     use futures::executor::block_on;
@@ -1664,13 +1667,12 @@ mod tests {
     };
     use crate::arrow::array::{Array, AsArray, BinaryArray, RecordBatch};
     use crate::arrow::compute::concat_batches;
-    use crate::arrow::datatypes::{Int64Type, TimestampMicrosecondType};
+    use crate::arrow::datatypes::TimestampMicrosecondType;
     use crate::committer::FileSystemCommitter;
-    use crate::engine::arrow_data::EngineDataArrowExt;
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
     use crate::object_store::local::LocalFileSystem;
-    use crate::plans::{Operation, Plan};
+    use crate::plans::Plan;
     use crate::snapshot::Snapshot;
     use crate::table_features::ColumnMappingMode;
     use crate::transaction::create_table::create_table;
@@ -1686,6 +1688,8 @@ mod tests {
     use crate::{Error, Result};
     use roaring::RoaringTreemap;
     use tempfile::TempDir;
+
+    use super::test_utils::{execute_batches, longs};
 
     mod scenarios;
 
@@ -1809,15 +1813,6 @@ mod tests {
         into_conflicted(commit_after_winners(url, engine, executor, txn, winners)?)
     }
 
-    /// Returns the record batches that `plan` produces.
-    fn execute_batches(executor: &dyn ScopedPlanExecutor, plan: Plan) -> Result<Vec<RecordBatch>> {
-        executor
-            .execute_op(Operation::QueryPlan(plan))?
-            .into_data()?
-            .map(|batch| Ok(batch?.try_into_record_batch()?))
-            .collect()
-    }
-
     /// Returns the rows of `plan` as one record batch.
     fn execute_one_batch(executor: &dyn ScopedPlanExecutor, plan: Plan) -> Result<RecordBatch> {
         let batches = execute_batches(executor, plan)?;
@@ -1841,15 +1836,6 @@ mod tests {
             .column_by_name(name)
             .unwrap()
             .as_boolean()
-            .iter()
-            .collect()
-    }
-
-    fn longs(batch: &RecordBatch, name: &str) -> Vec<Option<i64>> {
-        batch
-            .column_by_name(name)
-            .unwrap()
-            .as_primitive::<Int64Type>()
             .iter()
             .collect()
     }

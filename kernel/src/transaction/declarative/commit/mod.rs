@@ -692,22 +692,6 @@ pub(super) struct CommitOutcome {
     pub(super) committer_duration: Duration,
 }
 
-#[cfg(test)]
-impl CommitOutcome {
-    /// An outcome with no commit tags and no file changes. Tests use it to reach a conflict
-    /// without a commit.
-    pub(super) fn without_changes() -> Self {
-        Self {
-            commit_info: CommitInfo::default(),
-            dm_changes: Vec::new(),
-            file_stats: FileStatsDelta::default(),
-            num_dv_updates: 0,
-            prepare_duration: Duration::ZERO,
-            committer_duration: Duration::ZERO,
-        }
-    }
-}
-
 /// Returns the result of a commit that wrote nothing, and records its failure reason.
 fn failed_commit(failure: CommitFailure) -> CommitResult<UpdateTable, Declarative> {
     let reason = CommitFailureReason::from(&failure);
