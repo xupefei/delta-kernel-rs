@@ -248,6 +248,19 @@ pub struct DeclarativeWithEngineData;
 #[cfg(feature = "declarative-plans")]
 pub struct DeclarativeCreateTableCannotRemove;
 
+/// Declarative create-table transactions cannot delete rows.
+///
+/// ```compile_fail,E0599
+/// use delta_kernel::plans::RelationRef;
+/// use delta_kernel::transaction::{CreateTable, Declarative, Transaction};
+///
+/// fn delete(txn: &mut Transaction<CreateTable, Declarative>, rows: RelationRef) {
+///     txn.delete_rows_ref(rows);
+/// }
+/// ```
+#[cfg(feature = "declarative-plans")]
+pub struct DeclarativeCreateTableCannotDeleteRows;
+
 /// Declarative create-table transactions cannot update deletion vectors.
 ///
 /// ```compile_fail,E0599
