@@ -738,11 +738,6 @@ pub(crate) fn parse_bitmap_data(bytes: &[u8]) -> KernelResult<RoaringTreemap> {
 
 /// Rejects a bitmap with a position above `i64::MAX`, because the protocol requires a 0 top bit
 /// in every key.
-#[cfg(any(
-    test,
-    feature = "internal-api",
-    all(feature = "arrow-expression", feature = "default-engine-base")
-))]
 pub(crate) fn check_bitmap_positions(bitmap: &RoaringTreemap) -> KernelResult<()> {
     if let Some(max) = bitmap.max().filter(|max| *max > i64::MAX as u64) {
         return Err(KernelError::DeletionVector(format!(

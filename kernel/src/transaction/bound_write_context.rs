@@ -1,8 +1,6 @@
 use std::collections::HashMap;
-use std::num::NonZero;
 use std::sync::Arc;
 
-use rand::Rng;
 use url::Url;
 
 use super::WriteState;
@@ -13,6 +11,7 @@ use crate::partition::hive::build_partition_path;
 use crate::path_encoding::uri_encode_path;
 use crate::schema::SchemaRef;
 use crate::table_features::ColumnMappingMode;
+use crate::utils::random_alphanumeric_prefix;
 use crate::{KernelError, KernelResult};
 
 /// A write context for a specific partition or an unpartitioned table. Created by a
@@ -299,20 +298,10 @@ impl BoundWriteContext {
     }
 }
 
-/// Generates a random alphanumeric prefix of the given length for data file directory paths.
-/// Used to avoid S3 hotspots and to keep physical UUID column names out of paths when column
-/// mapping is enabled.
-fn random_alphanumeric_prefix(len: NonZero<usize>) -> String {
-    const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut rng = rand::rng();
-    (0..len.get())
-        .map(|_| CHARSET[rng.random_range(0..CHARSET.len())] as char)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::num::NonZero;
     use std::sync::Arc;
 
     use rstest::rstest;

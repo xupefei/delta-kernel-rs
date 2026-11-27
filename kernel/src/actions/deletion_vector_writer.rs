@@ -9,7 +9,8 @@ use bytes::Bytes;
 use roaring::RoaringTreemap;
 
 use crate::actions::deletion_vector::{
-    DeletionVectorDescriptor, DeletionVectorPath, DeletionVectorStorageType, create_dv_crc32,
+    DeletionVectorDescriptor, DeletionVectorPath, DeletionVectorStorageType,
+    check_bitmap_positions, create_dv_crc32,
 };
 use crate::{KernelError, KernelResult};
 
@@ -21,14 +22,16 @@ use crate::{KernelError, KernelResult};
 /// # Examples
 ///
 /// ```rust
+/// use std::collections::BTreeSet;
+///
 /// use delta_kernel::actions::deletion_vector_writer::DeletionVector;
 ///
 /// struct MyDeletionVector {
-///     deleted_indexes: Vec<u64>,
+///     deleted_indexes: BTreeSet<u64>,
 /// }
 ///
 /// impl DeletionVector for MyDeletionVector {
-///     type IndexIterator = std::vec::IntoIter<u64>;
+///     type IndexIterator = std::collections::btree_set::IntoIter<u64>;
 ///
 ///     fn into_iter(self) -> Self::IndexIterator {
 ///         self.deleted_indexes.into_iter()
@@ -47,14 +50,16 @@ pub trait DeletionVector: Sized {
     fn into_iter(self) -> Self::IndexIterator;
 
     /// Return the number of deleted rows in the deletion vector.
+    ///
+    /// This must equal the number of distinct indexes that [`DeletionVector::into_iter`] yields.
+    /// The writer rejects any other count.
     fn cardinality(&self) -> u64;
 
     /// Serialize the deletion vector into bytes.
     ///
-    /// This serializes the deletion vector in the format expected by the Delta Lake protocol.
-    /// it may be overridden for more efficient serialization if the implementation already has the
-    /// data in a suitable format. But generally, only do this if you fully understand the the
-    /// format requirements.
+    /// Return the portable Roaring treemap without the 4-byte magic number. The writer adds the
+    /// magic itself. Override this only if the implementation already holds the bitmap in that
+    /// form.
     fn serialize(self) -> KernelResult<Bytes> {
         let treemap: RoaringTreemap = self.into_iter().collect();
         let mut serialized = Vec::new();
@@ -72,11 +77,11 @@ pub trait DeletionVector: Sized {
 /// after writing the DV to storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletionVectorWriteResult {
-    /// Start of the data for this DV in number of bytes from the beginning of the file.
-    /// Does not include CRC length or size in bytes prefix.
+    /// Position of this DV's size field, in bytes from the beginning of the file.
     pub offset: i32,
 
-    /// Size of the serialized DV in bytes (raw data size).
+    /// Length of the `bitmapData`, including the 4-byte magic number. It excludes the size
+    /// field and the CRC.
     pub size_in_bytes: i32,
 
     /// Number of rows the deletion vector logically removes from the file.
@@ -183,10 +188,10 @@ impl DeletionVector for KernelDeletionVector {
 ///
 /// The writer produces deletion vector files in the Delta Lake format:
 /// - The first byte of the file is a version byte (currently 1)
-/// - Each DV is prefixed with a 4-byte size (big-endian) of the serialized data
-/// - Followed by a 4-byte magic number (0x6439d3d1, little-endian)
-/// - Followed by the serialized 64-bit Roaring Bitmap
-/// - Followed by a 4-byte CRC32 checksum (big-endian) of the serialized data
+/// - Each DV is prefixed with a 4-byte size (big-endian) of its `bitmapData`
+/// - The `bitmapData` is a 4-byte magic number (0x6439d3d1, little-endian), followed by the
+///   serialized 64-bit Roaring Bitmap
+/// - Followed by a 4-byte CRC32 checksum (big-endian) of the `bitmapData`
 ///
 /// # Examples
 ///
@@ -206,6 +211,9 @@ impl DeletionVector for KernelDeletionVector {
 pub struct StreamingDeletionVectorWriter<'a, W: Write> {
     writer: &'a mut W,
     current_offset: usize,
+    /// The first sink error. The output may be partly written.
+    /// Every later call fails with this error.
+    failure: Option<String>,
 }
 
 impl<'a, W: Write> StreamingDeletionVectorWriter<'a, W> {
@@ -225,6 +233,27 @@ impl<'a, W: Write> StreamingDeletionVectorWriter<'a, W> {
         Self {
             writer,
             current_offset: 0,
+            failure: None,
+        }
+    }
+
+    /// Writes `bytes` to the sink. A failed write poisons the writer, because the sink may now
+    /// hold part of a deletion vector.
+    fn write_bytes(&mut self, bytes: &[u8], what: &str) -> KernelResult<()> {
+        self.writer.write_all(bytes).map_err(|e| {
+            let message = format!("Failed to write {what}: {e}");
+            self.failure = Some(message.clone());
+            KernelError::generic(message)
+        })
+    }
+
+    /// Returns an error that names the earlier sink failure, if a write has failed.
+    fn check_not_failed(&self) -> KernelResult<()> {
+        match &self.failure {
+            Some(earlier) => Err(KernelError::generic(format!(
+                "Deletion vector writer cannot be used after an earlier write failed: {earlier}"
+            ))),
+            None => Ok(()),
         }
     }
 
@@ -246,9 +275,20 @@ impl<'a, W: Write> StreamingDeletionVectorWriter<'a, W> {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The writer fails to write data
-    /// - The deletion vector cannot be serialized
+    /// - The deletion vector cannot be serialized. The error from [`DeletionVector::serialize`] is
+    ///   returned unchanged. The built-in implementations return [`KernelError::Generic`].
+    /// - The serialized bytes are not exactly one Roaring bitmap. The error is
+    ///   [`KernelError::DeletionVector`].
+    /// - The bitmap has a position above `i64::MAX`, which the protocol forbids, or its
+    ///   [`DeletionVector::cardinality`] differs from the number of rows in the bitmap. The error
+    ///   is [`KernelError::DeletionVector`].
     /// - The offset or size would overflow an i32
+    /// - The writer fails to write data, or an earlier write failed. After a failed write, every
+    ///   later call fails too, because the sink may hold part of a deletion vector.
+    ///
+    /// The serialization, bitmap and cardinality errors leave the writer and output untouched.
+    /// The offset and size errors run after the version byte, so on the first call that byte
+    /// stays in the output.
     ///
     /// # Examples
     ///
@@ -264,16 +304,38 @@ impl<'a, W: Write> StreamingDeletionVectorWriter<'a, W> {
         &mut self,
         deletion_vector: impl DeletionVector,
     ) -> KernelResult<DeletionVectorWriteResult> {
-        // Serialize first so a failure leaves the writer state and output untouched.
+        self.check_not_failed()?;
+
+        // These checks run before the first byte is written, so their errors leave the output
+        // untouched. They read the serialized bytes, so they cover every `DeletionVector` impl.
         let cardinality = deletion_vector.cardinality();
         let serialized = deletion_vector.serialize()?;
+        let mut remaining = &serialized[..];
+        let bitmap = RoaringTreemap::deserialize_from(&mut remaining)
+            .map_err(|e| KernelError::DeletionVector(e.to_string()))?;
+        if !remaining.is_empty() {
+            return Err(KernelError::DeletionVector(format!(
+                "Deletion vector serialization has {} unexpected bytes after the bitmap",
+                remaining.len()
+            )));
+        }
+        check_bitmap_positions(&bitmap)?;
+        if cardinality != bitmap.len() {
+            return Err(KernelError::DeletionVector(format!(
+                "Deletion vector reports cardinality {cardinality}, but its bitmap holds {} rows",
+                bitmap.len()
+            )));
+        }
+        let descriptor_cardinality = i64::try_from(cardinality).map_err(|_| {
+            KernelError::DeletionVector(format!(
+                "Deletion vector cardinality {cardinality} exceeds the i64 range"
+            ))
+        })?;
 
-        // Write version byte on first write
+        // Write version byte on first write. The size and offset checks below run after this
+        // byte, so their error leaves it in the output.
         if self.current_offset == 0 {
-            // Write header.
-            self.writer
-                .write_all(&[1u8])
-                .map_err(|e| KernelError::generic(format!("Failed to write version byte: {e}")))?;
+            self.write_bytes(&[1u8], "version byte")?;
             self.current_offset = 1;
         }
 
@@ -299,21 +361,15 @@ impl<'a, W: Write> StreamingDeletionVectorWriter<'a, W> {
 
         // Write size (big-endian, as per Delta spec)
         let size_bytes = (dv_size as u32).to_be_bytes();
-        self.writer
-            .write_all(&size_bytes)
-            .map_err(|e| KernelError::generic(format!("Failed to write size: {e}")))?;
+        self.write_bytes(&size_bytes, "size")?;
 
         // Write magic number (little-endian)
         // This is the RoaringBitmapArray format magic
         let magic: u32 = 1681511377;
-        self.writer
-            .write_all(&magic.to_le_bytes())
-            .map_err(|e| KernelError::generic(format!("Failed to write magic: {e}")))?;
+        self.write_bytes(&magic.to_le_bytes(), "magic")?;
 
         // Write the serialized treemap
-        self.writer.write_all(&serialized).map_err(|e| {
-            KernelError::generic(format!("Failed to write deletion vector data: {e}"))
-        })?;
+        self.write_bytes(&serialized, "deletion vector data")?;
 
         // Calculate and write CRC32 checksum (big-endian)
         // The CRC must include both the magic and the serialized data
@@ -322,9 +378,7 @@ impl<'a, W: Write> StreamingDeletionVectorWriter<'a, W> {
         digest.update(&magic.to_le_bytes());
         digest.update(&serialized);
         let checksum = digest.finalize();
-        self.writer
-            .write_all(&checksum.to_be_bytes())
-            .map_err(|e| KernelError::generic(format!("Failed to write CRC32 checksum: {e}")))?;
+        self.write_bytes(&checksum.to_be_bytes(), "CRC32 checksum")?;
 
         // Update offset for next write (size_prefix + magic + data + crc)
         let bytes_written = 4 + dv_size + 4; // size + (magic + data) + crc
@@ -333,7 +387,7 @@ impl<'a, W: Write> StreamingDeletionVectorWriter<'a, W> {
         Ok(DeletionVectorWriteResult {
             offset: dv_offset,
             size_in_bytes: dv_size as i32,
-            cardinality: cardinality as i64,
+            cardinality: descriptor_cardinality,
         })
     }
 
@@ -344,7 +398,7 @@ impl<'a, W: Write> StreamingDeletionVectorWriter<'a, W> {
     ///
     /// # Errors
     ///
-    /// Returns an error if flushing the writer fails.
+    /// Returns an error if an earlier write failed, or if flushing the writer fails.
     ///
     /// # Examples
     ///
@@ -359,7 +413,7 @@ impl<'a, W: Write> StreamingDeletionVectorWriter<'a, W> {
         // for future-proofing. If we need to support formats that require footers (e.g., Puffin
         // files or new DV file formats), this provides a consistent place to add that logic
         // without breaking downstream code.
-        //
+        self.check_not_failed()?;
 
         self.writer
             .flush()
@@ -372,6 +426,7 @@ mod tests {
     use std::io::Cursor;
 
     use derive_more::Constructor;
+    use rstest::rstest;
 
     use super::*;
 
@@ -570,6 +625,207 @@ mod tests {
         let descriptor = writer.write_deletion_vector(test_dv).unwrap();
 
         assert_eq!(descriptor.cardinality, 3);
+    }
+
+    /// A deletion vector whose `cardinality` is the length of its index list, as in the trait's
+    /// doc example. Its `serialize` uses the default implementation.
+    struct IndexListDeletionVector {
+        indexes: Vec<u64>,
+    }
+
+    impl DeletionVector for IndexListDeletionVector {
+        type IndexIterator = std::vec::IntoIter<u64>;
+
+        fn into_iter(self) -> Self::IndexIterator {
+            self.indexes.into_iter()
+        }
+
+        fn cardinality(&self) -> u64 {
+            self.indexes.len() as u64
+        }
+    }
+
+    /// A deletion vector that returns caller-chosen bytes from `serialize` and a caller-chosen
+    /// cardinality.
+    struct RawSerializedDeletionVector {
+        serialized: Vec<u8>,
+        cardinality: u64,
+    }
+
+    impl DeletionVector for RawSerializedDeletionVector {
+        type IndexIterator = std::vec::IntoIter<u64>;
+
+        fn into_iter(self) -> Self::IndexIterator {
+            Vec::new().into_iter()
+        }
+
+        fn cardinality(&self) -> u64 {
+            self.cardinality
+        }
+
+        fn serialize(self) -> KernelResult<Bytes> {
+            Ok(Bytes::from(self.serialized))
+        }
+    }
+
+    /// Returns the portable serialization of a bitmap with the given positions.
+    fn portable_bitmap_bytes(positions: &[u64]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        RoaringTreemap::from_iter(positions.iter().copied())
+            .serialize_into(&mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    /// Asserts that `result` is a [`KernelError::DeletionVector`] error.
+    fn assert_deletion_vector_error<T: std::fmt::Debug>(result: KernelResult<T>) {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, KernelError::DeletionVector(_)),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// The cardinality of each case matches its bitmap, so the trailing-bytes case fails only on
+    /// the trailing bytes.
+    #[rstest]
+    #[case::trailing_bytes([portable_bitmap_bytes(&[1, 5]), vec![0, 0]].concat(), 2)]
+    #[case::not_a_bitmap(b"not a bitmap".to_vec(), 0)]
+    fn test_streaming_writer_rejects_invalid_serialized_bytes_without_writing(
+        #[case] serialized: Vec<u8>,
+        #[case] cardinality: u64,
+    ) {
+        let dv = RawSerializedDeletionVector {
+            serialized,
+            cardinality,
+        };
+        let mut buffer = Vec::new();
+        {
+            let mut writer = StreamingDeletionVectorWriter::new(&mut buffer);
+            assert_deletion_vector_error(writer.write_deletion_vector(dv));
+            writer.finalize().unwrap();
+        }
+        assert!(
+            buffer.is_empty(),
+            "rejected deletion vectors must not write bytes"
+        );
+    }
+
+    #[test]
+    fn test_streaming_writer_rejects_cardinality_mismatch_without_writing() {
+        // The cardinality is the index count, 3, but the bitmap holds 2 rows.
+        let dv = IndexListDeletionVector {
+            indexes: vec![1, 1, 2],
+        };
+
+        let mut buffer = Vec::new();
+        {
+            let mut writer = StreamingDeletionVectorWriter::new(&mut buffer);
+            assert_deletion_vector_error(writer.write_deletion_vector(dv));
+            writer.finalize().unwrap();
+        }
+        assert!(
+            buffer.is_empty(),
+            "rejected deletion vectors must not write bytes"
+        );
+    }
+
+    /// A sink whose write number `failing_write` (0-based) fails. Every other write succeeds.
+    struct FlakySink {
+        writes: usize,
+        failing_write: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl Write for FlakySink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let write = self.writes;
+            self.writes += 1;
+            if write == self.failing_write {
+                return Err(std::io::Error::other("sink is full"));
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_streaming_writer_fails_closed_after_sink_error() {
+        let mut sink = FlakySink {
+            writes: 0,
+            failing_write: 1,
+            bytes: Vec::new(),
+        };
+        let mut writer = StreamingDeletionVectorWriter::new(&mut sink);
+
+        // The version byte is write 0. The size field, write 1, fails.
+        let mut dv = KernelDeletionVector::new();
+        dv.add_deleted_row_indexes([1u64, 5]);
+        let err = writer.write_deletion_vector(dv).unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to write size"),
+            "unexpected error: {err}"
+        );
+
+        // A later call must fail and name the earlier failure, without writing bytes.
+        let mut dv = KernelDeletionVector::new();
+        dv.add_deleted_row_indexes([2u64]);
+        let err = writer.write_deletion_vector(dv).unwrap_err();
+        assert!(
+            matches!(err, KernelError::Generic(_)),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("Failed to write size"),
+            "unexpected error: {err}"
+        );
+
+        let err = writer.finalize().unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to write size"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            sink.bytes,
+            vec![1u8],
+            "only the version byte reached the sink"
+        );
+    }
+
+    #[test]
+    fn test_streaming_writer_rejects_position_above_i64_max_without_writing() {
+        let mut buffer = Vec::new();
+        {
+            let mut writer = StreamingDeletionVectorWriter::new(&mut buffer);
+
+            let mut kernel_dv = KernelDeletionVector::new();
+            kernel_dv.add_deleted_row_indexes([1u64 << 63]);
+            let err = writer.write_deletion_vector(kernel_dv).unwrap_err();
+            assert!(
+                matches!(err, KernelError::DeletionVector(_)),
+                "unexpected error: {err}"
+            );
+
+            // The default `serialize` path must reject the same position.
+            let custom_dv = IndexListDeletionVector {
+                indexes: vec![1u64 << 63],
+            };
+            let err = writer.write_deletion_vector(custom_dv).unwrap_err();
+            assert!(
+                matches!(err, KernelError::DeletionVector(_)),
+                "unexpected error: {err}"
+            );
+
+            writer.finalize().unwrap();
+        }
+        assert!(
+            buffer.is_empty(),
+            "rejected deletion vectors must not write bytes"
+        );
     }
 
     #[test]

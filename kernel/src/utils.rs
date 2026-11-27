@@ -2,11 +2,13 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::marker::PhantomData;
+use std::num::NonZero;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use delta_kernel_derive::internal_api;
+use rand::Rng;
 use url::Url;
 
 use crate::{FileSize, KernelError, KernelResult};
@@ -263,6 +265,17 @@ where
             }
         }
     }
+}
+
+/// Returns a new random string of `len` ASCII letters and digits on each call. The prefix
+/// spreads object keys across S3 partitions, and it keeps physical UUID column names out of
+/// paths when column mapping is enabled.
+pub(crate) fn random_alphanumeric_prefix(len: NonZero<usize>) -> String {
+    const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut rng = rand::rng();
+    (0..len.get())
+        .map(|_| CHARSET[rng.random_range(0..CHARSET.len())] as char)
+        .collect()
 }
 
 #[cfg(test)]
