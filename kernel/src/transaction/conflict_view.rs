@@ -69,6 +69,16 @@ pub trait ConflictView: sealed::Sealed {
     /// the relation in `ex`, and later calls return that relation.
     fn txn_read_files(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef>;
 
+    /// One row for each winner and file that both T and that winner changed, with the schema of
+    /// [`FILE_CONFLICTS_SCHEMA`].
+    ///
+    /// The plan has one branch for each winner, so its size grows with the number of winners. A
+    /// winner `add` never produces a row, because T changes only files that already exist. A
+    /// winner's remove and add of one path form one `dv_update`.
+    ///
+    /// Each call retains a new relation in `ex`.
+    fn file_conflicts(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef>;
+
     /// The facts of T.
     fn txn(&self) -> &TxnFacts;
 }
@@ -126,6 +136,20 @@ impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
             };
             ex.execute_and_retain("txn_read_files", plan.build()?)
         })
+    }
+
+    fn file_conflicts(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
+        let txn_changes = self.txn_file_changes(ex)?;
+        let winner_changes = self.winner_file_changes(ex)?;
+        let versions: Vec<Version> = self
+            .conflict
+            .winners
+            .commits()
+            .iter()
+            .map(|winner| winner.version)
+            .collect();
+        let plan = file_conflicts_plan(&txn_changes, &winner_changes, &versions)?;
+        ex.execute_and_retain("file_conflicts", plan.build()?)
     }
 
     fn txn(&self) -> &TxnFacts {
@@ -416,6 +440,45 @@ pub(crate) const CHANGE_KIND_REMOVE: &str = "remove";
 pub(crate) const CHANGE_KIND_DV_UPDATE: &str = "dv_update";
 /// The `change_kind` of a row delete in [`TXN_FILE_CHANGES_SCHEMA`].
 pub(crate) const CHANGE_KIND_ROW_DELETE: &str = "row_delete";
+
+/// Returns the predicate of the winner file changes that remove a file: a remove, or a
+/// deletion-vector update.
+pub(crate) fn removes_file_predicate() -> Predicate {
+    Predicate::or(
+        Predicate::eq(col!("change_kind"), lit(CHANGE_KIND_REMOVE)),
+        Predicate::eq(col!("change_kind"), lit(CHANGE_KIND_DV_UPDATE)),
+    )
+}
+
+/// The rows of [`ConflictView::file_conflicts`]: one row for each winner and file that both T and
+/// that winner changed.
+///
+/// `commit_declarative` rejects a staged `delete_rows_ref`, so no real commit yields a `row_delete`
+/// row. Only a `row_delete` row can set `overlap` or make `mergeable` true.
+///
+/// - `file_id`: the file.
+/// - `version`: the winner's version.
+/// - `winner_change`: the winner's change to the file, `remove` or `dv_update`.
+/// - `txn_change`: T's change to the file, `remove`, `row_delete` or `dv_update`.
+/// - `winner_restores_rows`: for `dv_update`, whether the winner restores a deleted row. NULL for
+///   `remove`.
+/// - `overlap`: for `row_delete` against `dv_update`, whether a row that T deletes is also newly
+///   deleted by the winner. A winner's newly deleted rows are the rows that its new deletion vector
+///   deletes and its old one does not. NULL for the other pairs.
+/// - `winner_no_rows_copied`: the winner's `noRowsCopied` tag. NULL means the winner may copy rows.
+/// - `mergeable`: whether Kernel can merge T's row deletes into the winner's deletion vector. It is
+///   true only for `row_delete` against a `dv_update` that restores no row and copies no row. A
+///   NULL in any of these inputs gives false.
+pub static FILE_CONFLICTS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null "file_id": STRING,
+    not_null "version": LONG,
+    not_null "winner_change": STRING,
+    not_null "txn_change": STRING,
+    nullable "winner_restores_rows": BOOLEAN,
+    nullable "overlap": BOOLEAN,
+    nullable "winner_no_rows_copied": BOOLEAN,
+    not_null "mergeable": BOOLEAN,
+};
 
 /// The schema of one element of the `domains` array of [`WINNER_COMMITS_SCHEMA`].
 static WINNER_DOMAIN_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
@@ -723,6 +786,15 @@ const NEW_DELETION_VECTOR: &str = "new_deletion_vector";
 const READ_DELETION_VECTOR: &str = "read_deletion_vector";
 /// The bitmap of the read deletion vector of a `txn_file_changes` row.
 const READ_BITMAP: &str = "read_bitmap";
+/// The presence markers and the columns of a T side or a winner side in [`FILE_PAIR_SCHEMA`].
+const TXN_PRESENT: &str = "txn_present";
+const TXN_CHANGE: &str = "txn_change";
+const TXN_DELETED: &str = "txn_deleted";
+const WINNER_PRESENT: &str = "winner_present";
+const WINNER_CHANGE: &str = "winner_change";
+const WINNER_NEWLY_DELETED: &str = "winner_newly_deleted";
+const WINNER_RESTORES_ROWS: &str = "winner_restores_rows";
+const WINNER_NO_ROWS_COPIED: &str = "winner_no_rows_copied";
 
 impl ConflictedTransaction<UpdateTable, Declarative> {
     /// Returns the options that parse the partition values of the winners. T without reads uses
@@ -1029,6 +1101,153 @@ fn txn_file_changes_plan(lookup: &RelationRef, table_root: &Url) -> KernelResult
             ]),
             TXN_FILE_CHANGES_SCHEMA.clone(),
         )
+}
+
+/// The rows of one file pair before the aggregate of [`file_conflicts_plan`]. A side sets its own
+/// columns, and the other side's columns are NULL. The aggregate keeps the first non-null value of
+/// each column, so a file that both sides changed has the values of both.
+static FILE_PAIR_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null (FILE_ID_NAME): STRING,
+    nullable (TXN_PRESENT): BOOLEAN,
+    nullable (TXN_CHANGE): STRING,
+    nullable (TXN_DELETED): BINARY,
+    nullable (WINNER_PRESENT): BOOLEAN,
+    nullable (WINNER_CHANGE): STRING,
+    nullable (WINNER_NEWLY_DELETED): BINARY,
+    nullable (WINNER_RESTORES_ROWS): BOOLEAN,
+    nullable (WINNER_NO_ROWS_COPIED): BOOLEAN,
+};
+
+/// The columns of [`FILE_PAIR_SCHEMA`] that the aggregate keeps.
+const FILE_PAIR_VALUE_COLUMNS: [&str; 8] = [
+    TXN_PRESENT,
+    TXN_CHANGE,
+    TXN_DELETED,
+    WINNER_PRESENT,
+    WINNER_CHANGE,
+    WINNER_NEWLY_DELETED,
+    WINNER_RESTORES_ROWS,
+    WINNER_NO_ROWS_COPIED,
+];
+
+/// Builds the rows of [`FILE_CONFLICTS_SCHEMA`] for the winners at `versions`.
+///
+/// The IR has no inner join, so each winner has one branch. A branch pairs the rows of
+/// `txn_changes` with the `remove` and `dv_update` rows of that winner in `winner_changes`, by
+/// `file_id`. It keeps the files that both sides hold. The plan size grows with the number of
+/// winners.
+fn file_conflicts_plan(
+    txn_changes: &RelationRef,
+    winner_changes: &RelationRef,
+    versions: &[Version],
+) -> KernelResult<PlanBuilder> {
+    if versions.is_empty() {
+        return empty_relation(FILE_CONFLICTS_SCHEMA.clone());
+    }
+    let branches = versions
+        .iter()
+        .map(|&version| file_conflicts_at(txn_changes, winner_changes, version))
+        .collect::<KernelResult<Vec<_>>>()?;
+    PlanBuilder::union_all(branches)
+}
+
+/// Builds the branch of [`file_conflicts_plan`] for the winner at `version`.
+fn file_conflicts_at(
+    txn_changes: &RelationRef,
+    winner_changes: &RelationRef,
+    version: Version,
+) -> KernelResult<PlanBuilder> {
+    let version = version_as_i64(version)?;
+    let txn_side = PlanBuilder::relation_source(txn_changes.clone()).project(
+        Expression::struct_from([
+            col!(FILE_ID_NAME),
+            lit(true),
+            col!("change_kind"),
+            col!(DELETED),
+            null_lit(DataType::BOOLEAN),
+            null_lit(DataType::STRING),
+            null_lit(DataType::BINARY),
+            null_lit(DataType::BOOLEAN),
+            null_lit(DataType::BOOLEAN),
+        ]),
+        FILE_PAIR_SCHEMA.clone(),
+    )?;
+    let winner_side = PlanBuilder::relation_source(winner_changes.clone())
+        .filter(Predicate::and(
+            Predicate::eq(col!(VERSION), lit(version)),
+            removes_file_predicate(),
+        ))?
+        .project(
+            Expression::struct_from([
+                col!(FILE_ID_NAME),
+                null_lit(DataType::BOOLEAN),
+                null_lit(DataType::STRING),
+                null_lit(DataType::BINARY),
+                lit(true),
+                col!("change_kind"),
+                col!("newly_deleted"),
+                col!("restores_rows"),
+                col!("no_rows_copied"),
+            ]),
+            FILE_PAIR_SCHEMA.clone(),
+        )?;
+
+    let row_delete_against_dv_update = Predicate::and(
+        Predicate::eq(col!(TXN_CHANGE), lit("row_delete")),
+        Predicate::eq(col!(WINNER_CHANGE), lit("dv_update")),
+    );
+    let overlap = Expression::case_when(
+        [(row_delete_against_dv_update.clone(), overlap_expr())],
+        null_lit(DataType::BOOLEAN),
+    );
+    let mergeable = Expression::coalesce([
+        Expression::from(Predicate::and(
+            row_delete_against_dv_update,
+            Predicate::and(
+                Predicate::eq(col!(WINNER_RESTORES_ROWS), lit(false)),
+                Predicate::eq(col!(WINNER_NO_ROWS_COPIED), lit(true)),
+            ),
+        )),
+        lit(false),
+    ]);
+
+    PlanBuilder::union_all([txn_side, winner_side])?
+        .aggregate_by([column_name!(FILE_ID_NAME)], |aggs| {
+            FILE_PAIR_VALUE_COLUMNS.iter().fold(aggs, |aggs, name| {
+                aggs.first_non_null(ColumnName::new([*name]))
+            })
+        })?
+        .filter(Predicate::and(
+            col!(TXN_PRESENT).is_not_null(),
+            col!(WINNER_PRESENT).is_not_null(),
+        ))?
+        .project(
+            Expression::struct_from([
+                col!(FILE_ID_NAME),
+                lit(version),
+                col!(WINNER_CHANGE),
+                col!(TXN_CHANGE),
+                col!(WINNER_RESTORES_ROWS),
+                overlap,
+                col!(WINNER_NO_ROWS_COPIED),
+                mergeable,
+            ]),
+            FILE_CONFLICTS_SCHEMA.clone(),
+        )
+}
+
+/// Returns whether T's deleted rows share a row with the winner's newly deleted rows. The count of
+/// T's rows that the winner does not newly delete is subtracted from the count of T's rows. The
+/// difference is the shared count, and no step can overflow.
+fn overlap_expr() -> Expression {
+    let count =
+        |bitmap: Expression| Expression::unary(UnaryExpressionOp::BitmapCardinality, bitmap);
+    let shared = count(col!(TXN_DELETED))
+        - count(Expression::bitmap_and_not([
+            col!(TXN_DELETED),
+            col!(WINNER_NEWLY_DELETED),
+        ]));
+    Expression::from(Predicate::gt(shared, lit(0i64)))
 }
 
 #[cfg(test)]
@@ -2588,6 +2807,407 @@ mod tests {
                     deleted: Some(vec![3]),
                     restores_rows: Some(false),
                     fail_on_overlap: None,
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    /// One row of [`ConflictView::file_conflicts`].
+    #[derive(Debug, PartialEq)]
+    struct FileConflictRow {
+        file_id: String,
+        version: i64,
+        winner_change: String,
+        txn_change: String,
+        winner_restores_rows: Option<bool>,
+        overlap: Option<bool>,
+        winner_no_rows_copied: Option<bool>,
+        mergeable: bool,
+    }
+
+    /// The expected row of `file_id` for T's `row_delete` against winner `version`, when the
+    /// winner's `dv_update` deletes rows and copies none.
+    fn mergeable_row(file_id: &str, version: i64) -> FileConflictRow {
+        FileConflictRow {
+            file_id: file_id.to_string(),
+            version,
+            winner_change: "dv_update".to_string(),
+            txn_change: "row_delete".to_string(),
+            winner_restores_rows: Some(false),
+            overlap: Some(false),
+            winner_no_rows_copied: Some(true),
+            mergeable: true,
+        }
+    }
+
+    /// The `deleted` bitmap of `positions`, or NULL for `None`.
+    fn optional_bitmap(positions: Option<&[u64]>) -> KernelResult<Scalar> {
+        match positions {
+            Some(positions) => {
+                let bitmap: RoaringTreemap = positions.iter().copied().collect();
+                Ok(Scalar::Binary(encode_bitmap_data(&bitmap)?))
+            }
+            None => Ok(Scalar::Null(DataType::BINARY)),
+        }
+    }
+
+    /// A row of [`TXN_FILE_CHANGES_SCHEMA`] for T's `change_kind` of `file_id`.
+    fn txn_row(
+        file_id: &str,
+        change_kind: &str,
+        deleted: Option<&[u64]>,
+    ) -> KernelResult<Vec<Scalar>> {
+        Ok(vec![
+            file_id.into(),
+            change_kind.into(),
+            optional_bitmap(deleted)?,
+            optional(None::<bool>, DataType::BOOLEAN),
+            optional(None::<bool>, DataType::BOOLEAN),
+        ])
+    }
+
+    /// A row of [`WINNER_FILE_CHANGES_SCHEMA`] for the winner at `version`. The helper always
+    /// sets `data_change` to true.
+    fn winner_row(
+        version: i64,
+        file_id: &str,
+        change_kind: &str,
+        newly_deleted: Option<&[u64]>,
+        restores_rows: Option<bool>,
+        no_rows_copied: Option<bool>,
+    ) -> KernelResult<Vec<Scalar>> {
+        Ok(vec![
+            version.into(),
+            file_id.into(),
+            change_kind.into(),
+            true.into(),
+            optional_bitmap(newly_deleted)?,
+            optional(restores_rows, DataType::BOOLEAN),
+            optional(no_rows_copied, DataType::BOOLEAN),
+        ])
+    }
+
+    /// Reads the rows of the `file_conflicts` `plan`, sorted by `file_id` and version.
+    fn read_file_conflicts(
+        executor: &dyn ScopedPlanExecutor,
+        plan: Plan,
+    ) -> Result<Vec<FileConflictRow>> {
+        let mut rows = Vec::new();
+        for batch in execute_batches(executor, plan)? {
+            let file_ids = strings(&batch, "file_id");
+            let versions = longs(&batch, "version");
+            let winner_kinds = strings(&batch, "winner_change");
+            let txn_kinds = strings(&batch, "txn_change");
+            let restores = bools(&batch, "winner_restores_rows");
+            let overlaps = bools(&batch, "overlap");
+            let copied = bools(&batch, "winner_no_rows_copied");
+            let mergeable = bools(&batch, "mergeable");
+            for row in 0..batch.num_rows() {
+                rows.push(FileConflictRow {
+                    file_id: file_ids[row].clone().unwrap(),
+                    version: versions[row].unwrap(),
+                    winner_change: winner_kinds[row].clone().unwrap(),
+                    txn_change: txn_kinds[row].clone().unwrap(),
+                    winner_restores_rows: restores[row],
+                    overlap: overlaps[row],
+                    winner_no_rows_copied: copied[row],
+                    mergeable: mergeable[row].unwrap(),
+                });
+            }
+        }
+        rows.sort_by_key(|row| (row.file_id.clone(), row.version));
+        Ok(rows)
+    }
+
+    /// Retains `txn_rows` and `winner_rows` in `executor`, and reads the `file_conflicts` rows of
+    /// the winners at `versions`.
+    fn file_conflict_rows(
+        executor: &dyn ScopedPlanExecutor,
+        txn_rows: Vec<Vec<Scalar>>,
+        winner_rows: Vec<Vec<Scalar>>,
+        versions: &[Version],
+    ) -> Result<Vec<FileConflictRow>> {
+        let txn_changes = executor.execute_and_retain(
+            "txn_changes",
+            PlanBuilder::values(TXN_FILE_CHANGES_SCHEMA.clone(), txn_rows)?.build()?,
+        )?;
+        let winner_changes = executor.execute_and_retain(
+            "winner_changes",
+            PlanBuilder::values(WINNER_FILE_CHANGES_SCHEMA.clone(), winner_rows)?.build()?,
+        )?;
+        let plan = file_conflicts_plan(&txn_changes, &winner_changes, versions)?.build()?;
+        read_file_conflicts(executor, plan)
+    }
+
+    #[rstest]
+    #[case::no_overlap(&[3, 8], false)]
+    #[case::overlap(&[5, 8], true)]
+    fn row_delete_against_a_delete_only_dv_update_is_mergeable(
+        #[case] winner_newly_deleted: &[u64],
+        #[case] overlap: bool,
+    ) -> Result<()> {
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let rows = file_conflict_rows(
+            &executor,
+            vec![txn_row("f.parquet", "row_delete", Some(&[5, 7]))?],
+            vec![winner_row(
+                1,
+                "f.parquet",
+                "dv_update",
+                Some(winner_newly_deleted),
+                Some(false),
+                Some(true),
+            )?],
+            &[1],
+        )?;
+
+        assert_eq!(
+            rows,
+            vec![FileConflictRow {
+                overlap: Some(overlap),
+                ..mergeable_row("f.parquet", 1)
+            }]
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::restores_rows(true, Some(true))]
+    #[case::may_copy_rows(false, Some(false))]
+    #[case::copy_tag_absent(false, None)]
+    fn winner_that_restores_or_may_copy_rows_is_not_mergeable(
+        #[case] restores_rows: bool,
+        #[case] no_rows_copied: Option<bool>,
+    ) -> Result<()> {
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let rows = file_conflict_rows(
+            &executor,
+            vec![txn_row("f.parquet", "row_delete", Some(&[5, 7]))?],
+            vec![winner_row(
+                1,
+                "f.parquet",
+                "dv_update",
+                Some(&[3, 8]),
+                Some(restores_rows),
+                no_rows_copied,
+            )?],
+            &[1],
+        )?;
+
+        assert_eq!(
+            rows,
+            vec![FileConflictRow {
+                winner_restores_rows: Some(restores_rows),
+                winner_no_rows_copied: no_rows_copied,
+                mergeable: false,
+                ..mergeable_row("f.parquet", 1)
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn remove_against_dv_update_and_row_delete_against_remove_are_not_mergeable() -> Result<()> {
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let rows = file_conflict_rows(
+            &executor,
+            vec![
+                txn_row("g.parquet", "remove", None)?,
+                txn_row("h.parquet", "row_delete", Some(&[5, 7]))?,
+            ],
+            vec![
+                winner_row(
+                    1,
+                    "g.parquet",
+                    "dv_update",
+                    Some(&[3]),
+                    Some(false),
+                    Some(true),
+                )?,
+                winner_row(1, "h.parquet", "remove", None, None, Some(true))?,
+            ],
+            &[1],
+        )?;
+
+        assert_eq!(
+            rows,
+            vec![
+                FileConflictRow {
+                    txn_change: "remove".to_string(),
+                    overlap: None,
+                    mergeable: false,
+                    ..mergeable_row("g.parquet", 1)
+                },
+                FileConflictRow {
+                    winner_change: "remove".to_string(),
+                    winner_restores_rows: None,
+                    overlap: None,
+                    mergeable: false,
+                    ..mergeable_row("h.parquet", 1)
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn each_winner_that_changes_a_file_gives_one_row() -> Result<()> {
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let rows = file_conflict_rows(
+            &executor,
+            vec![txn_row("f.parquet", "row_delete", Some(&[5, 7]))?],
+            vec![
+                winner_row(
+                    1,
+                    "f.parquet",
+                    "dv_update",
+                    Some(&[3, 8]),
+                    Some(false),
+                    Some(true),
+                )?,
+                winner_row(
+                    2,
+                    "f.parquet",
+                    "dv_update",
+                    Some(&[4]),
+                    Some(false),
+                    Some(false),
+                )?,
+            ],
+            &[1, 2],
+        )?;
+
+        assert_eq!(
+            rows,
+            vec![
+                mergeable_row("f.parquet", 1),
+                FileConflictRow {
+                    winner_no_rows_copied: Some(false),
+                    mergeable: false,
+                    ..mergeable_row("f.parquet", 2)
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_one_side_or_a_winner_add_gives_no_row() -> Result<()> {
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let rows = file_conflict_rows(
+            &executor,
+            vec![
+                txn_row("t.parquet", "row_delete", Some(&[5]))?,
+                txn_row("added.parquet", "remove", None)?,
+            ],
+            vec![
+                winner_row(1, "w.parquet", "remove", None, None, None)?,
+                winner_row(1, "added.parquet", "add", None, None, None)?,
+            ],
+            &[1],
+        )?;
+
+        assert!(rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn no_winner_versions_give_no_rows() -> Result<()> {
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let rows = file_conflict_rows(
+            &executor,
+            vec![txn_row("f.parquet", "row_delete", Some(&[5]))?],
+            vec![winner_row(
+                1,
+                "f.parquet",
+                "dv_update",
+                Some(&[3]),
+                Some(false),
+                Some(true),
+            )?],
+            &[],
+        )?;
+
+        assert!(rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn file_conflicts_pairs_the_changes_of_a_real_conflict() -> Result<()> {
+        let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        // Version 1 adds `a.parquet` and `b.parquet`, and T reads version 1.
+        let mut setup = declarative_append(&url, &engine)?;
+        let stats_schema = setup.stats_schema()?;
+        setup.add_files_ref(stage_add(
+            &executor,
+            &stats_schema,
+            "a.parquet",
+            10,
+            Some(10),
+        )?);
+        setup.add_files_ref(stage_add(
+            &executor,
+            &stats_schema,
+            "b.parquet",
+            10,
+            Some(10),
+        )?);
+        setup
+            .commit_declarative(&engine, &executor)?
+            .unwrap_committed();
+
+        let read_snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+        let mut txn = declarative_append(&url, &engine)?;
+        stage_removes(&mut txn, &executor, &["a.parquet"])?;
+        txn.update_deletion_vectors_ref(
+            stage_new_dv(&executor, "b.parquet", &inline_dv(&[1, 4])?)?,
+            stage_scan_rows(&executor, &engine, &read_snapshot)?,
+        );
+        // Winner 2 removes `a.parquet`. Winner 3 gives `b.parquet` a new deletion vector.
+        let winners = [
+            (
+                2,
+                vec![commit_info(None), remove_json("a.parquet", None, true)],
+            ),
+            (
+                3,
+                vec![
+                    commit_info(Some(json!({"noRowsCopied": "true"}))),
+                    remove_json("b.parquet", None, true),
+                    add_json("b.parquet", Some(&inline_dv(&[1, 4, 6])?), true),
+                ],
+            ),
+        ];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.file_conflicts(&executor)?;
+        let rows = read_file_conflicts(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(
+            rows,
+            vec![
+                FileConflictRow {
+                    file_id: "a.parquet".to_string(),
+                    version: 2,
+                    winner_change: "remove".to_string(),
+                    txn_change: "remove".to_string(),
+                    winner_restores_rows: None,
+                    overlap: None,
+                    winner_no_rows_copied: None,
+                    mergeable: false,
+                },
+                FileConflictRow {
+                    file_id: "b.parquet".to_string(),
+                    version: 3,
+                    winner_change: "dv_update".to_string(),
+                    txn_change: "dv_update".to_string(),
+                    winner_restores_rows: Some(false),
+                    overlap: None,
+                    winner_no_rows_copied: Some(true),
+                    mergeable: false,
                 },
             ]
         );
