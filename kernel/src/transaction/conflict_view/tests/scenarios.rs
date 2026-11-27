@@ -27,7 +27,7 @@ use crate::transaction::declarative::test_utils::{
     stage_removes, stage_scan_rows,
 };
 use crate::transaction::occ::view_checks::read_delete;
-use crate::transaction::occ::{Conflict, ConflictKind, OccCheck, WinnerRule, detect_conflicts};
+use crate::transaction::occ::{Conflict, ConflictKind, OccCheck, WinnerRule, base_occ};
 use crate::unit_test_utils::metadata_action;
 
 /// The version of the first winner's conflict. T reads version 2.
@@ -430,7 +430,7 @@ fn dv_update_winner_reports_a_read_append_conflict_at_winner_one() -> Result<()>
     let (url, _dir) = base_table(&engine, &executor)?;
     let spec = scenario_spec(Scenario::DeletesInTwoFiles)?;
     let conflicted = conflict_for(&url, &engine, &executor, &spec)?;
-    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
+    let detected = conflict_summary(base_occ(&conflicted, &executor)?);
     let expected = (
         CONFLICT_VERSION,
         Some("DELETE".to_string()),
@@ -454,7 +454,7 @@ fn metadata_winner_reports_a_metadata_conflict() -> Result<()> {
         &[(CONFLICT_VERSION, vec![commit_info(None), metadata])],
     );
     let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
-    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
+    let detected = conflict_summary(base_occ(&conflicted, &executor)?);
     let expected = (
         CONFLICT_VERSION,
         Some("WRITE".to_string()),
@@ -483,7 +483,7 @@ fn blind_append_winner_under_write_serializable_gives_no_conflict() -> Result<()
         )],
     );
     let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
-    assert_eq!(detect_conflicts(&conflicted, &executor)?, None);
+    assert_eq!(base_occ(&conflicted, &executor)?, None);
     Ok(())
 }
 
@@ -522,7 +522,7 @@ fn metadata_conflict_comes_before_an_unreadable_winner_file() -> Result<()> {
         ],
     );
     let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
-    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
+    let detected = conflict_summary(base_occ(&conflicted, &executor)?);
     let expected = (
         CONFLICT_VERSION,
         Some("WRITE".to_string()),
@@ -532,7 +532,7 @@ fn metadata_conflict_comes_before_an_unreadable_winner_file() -> Result<()> {
     Ok(())
 }
 
-/// Under SnapshotIsolation, `detect_conflicts` returns `Unsupported` before it reads the winner's
+/// Under SnapshotIsolation, `base_occ` returns `Unsupported` before it reads the winner's
 /// deletion vector.
 #[test]
 fn snapshot_isolation_is_unsupported_before_an_unreadable_winner_file() -> Result<()> {
@@ -544,7 +544,7 @@ fn snapshot_isolation_is_unsupported_before_an_unreadable_winner_file() -> Resul
     let txn = stage_t(&url, &engine, &executor, false)?;
     write_winners(&url, &[(4, winner_with_unreadable_dv()?)]);
     let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
-    let err = detect_conflicts(&conflicted, &executor).unwrap_err();
+    let err = base_occ(&conflicted, &executor).unwrap_err();
     assert!(
         matches!(err.without_backtrace(), KernelError::Unsupported(_)),
         "unexpected error: {err}"
@@ -603,7 +603,7 @@ fn read_files_grow_when_a_winner_rewrites_a_read_file_and_copies_rows() -> Resul
             row_change(4, "h", "delete", Some(1)),
         ]
     );
-    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
+    let detected = conflict_summary(base_occ(&conflicted, &executor)?);
     let expected = (
         CONFLICT_VERSION,
         Some("WRITE".to_string()),
