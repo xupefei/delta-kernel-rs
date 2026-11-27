@@ -1296,8 +1296,8 @@ pub enum CommitFailureReason {
     /// A staged deletion vector update's file changed after the transaction read it, so the
     /// commit wrote nothing.
     CannotRebase,
-    /// A staged row delete is already deleted by the current deletion vector of its file, so the
-    /// commit wrote nothing.
+    /// A staged row delete is already deleted by the current deletion vector of its file, and its
+    /// `fail_on_overlap` is NULL or true, so the commit wrote nothing.
     Overlap,
 }
 

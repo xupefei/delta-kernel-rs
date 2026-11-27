@@ -94,7 +94,7 @@ pub use conflict_view::{
 #[cfg(feature = "declarative-plans")]
 use declarative::rebase_state::rebase_settings;
 #[cfg(feature = "declarative-plans")]
-pub use declarative::{DELETE_ROWS_SCHEMA, FILE_ID_SCHEMA, Reads};
+pub use declarative::{DELETE_ROWS_SCHEMA, DELETE_ROWS_WITH_OVERLAP_SCHEMA, FILE_ID_SCHEMA, Reads};
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
 pub use exec_mode::{ExecutionMode, Imperative};
@@ -1051,7 +1051,7 @@ pub enum CommitFailure {
     /// from the one in its `existing_data_files` row.
     CannotRebase { file_id: String },
     /// A row that `delete_rows_ref` stages for a file is already deleted by the file's current
-    /// deletion vector.
+    /// deletion vector, and the row fails on overlap, as [`DELETE_ROWS_WITH_OVERLAP_SCHEMA`] says.
     Overlap { file_id: String },
 }
 

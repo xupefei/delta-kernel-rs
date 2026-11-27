@@ -37,7 +37,8 @@ pub(super) enum DvMergeOutcome {
     /// holds the merged deletion vector. A file whose staged rows are all deleted already has no
     /// row.
     Merged(RelationRef),
-    /// A staged row of `file_id` is already deleted by the file's current deletion vector.
+    /// A staged row of `file_id` is already deleted by the file's current deletion vector, and its
+    /// `fail_on_overlap` holds, as [`STAGED_FILE_LOOKUP_SCHEMA`] says.
     Overlap { file_id: String },
 }
 

@@ -114,10 +114,12 @@ impl Transaction<UpdateTable, Declarative> {
     ///
     /// The commit merges each staged row delete into the deletion vector of its file. The merged
     /// deletion vector is written to a new file, and the commit replaces the file's current
-    /// deletion vector with it. If the current deletion vector already deletes a staged row, the
-    /// commit returns [`CommitResult::Failed`] with [`CommitFailure::Overlap`], and nothing is
-    /// written. A merge needs a table that enables deletion vectors, and a plan executor with full
-    /// capabilities.
+    /// deletion vector with it. If the current deletion vector already deletes a staged row that
+    /// fails on overlap, as
+    /// [`DELETE_ROWS_WITH_OVERLAP_SCHEMA`](crate::transaction::DELETE_ROWS_WITH_OVERLAP_SCHEMA)
+    /// says, the commit returns [`CommitResult::Failed`] with [`CommitFailure::Overlap`], and
+    /// nothing is written. A merge needs a table that enables deletion vectors, and a plan executor
+    /// with full capabilities.
     ///
     /// The commit returns [`KernelError::Unsupported`], before it writes, if the transaction stages
     /// connector commit info or a manifest write, or a deletion vector update or a row delete on a

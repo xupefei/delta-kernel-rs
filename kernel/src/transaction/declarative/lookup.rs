@@ -54,7 +54,8 @@ const LOOKUP_RELATION_NAME: &str = "staged_file_lookup";
 /// - `change`: the staged change, `remove`, `delete_rows` or `dv_update`.
 /// - `deleted`: the deleted rows of a `delete_rows` change, as the bytes of a DV `bitmapData`.
 /// - `fail_on_overlap`: whether a `delete_rows` change fails when it deletes a row that the file's
-///   current deletion vector already deletes. Always true. The merge reads a NULL value as true.
+///   current deletion vector already deletes. It is the staged `fail_on_overlap`, with NULL as
+///   true. A staged relation without the column gives true.
 /// - `num_records`: the executor's parse of the live add's `stats.numRecords`, or null when the
 ///   stats have none. The parse may coerce a value, for example `5.7` to 5 or `"10"` to 10, and one
 ///   `stats` that fails to parse makes the column null in its whole batch. Nothing in the commit
@@ -495,13 +496,19 @@ fn staged_rows(staged: &Declarative, schema: &SchemaRef) -> KernelResult<Vec<Pla
         rows.push(PlanBuilder::relation_source(files.clone()).project(row, schema.clone())?);
     }
     for deletes in &staged.row_deletes {
+        // Without the column, every overlap fails.
+        let fail_on_overlap = if deletes.schema().contains("fail_on_overlap") {
+            Expression::coalesce([col!("fail_on_overlap"), lit(true)])
+        } else {
+            lit(true)
+        };
         let row = lookup_row(
             schema,
             col!(FILE_ID_NAME),
             vec![
                 ("change", lit(DELETE_ROWS_CHANGE)),
                 ("deleted", col!("deleted")),
-                ("fail_on_overlap", lit(true)),
+                ("fail_on_overlap", fail_on_overlap),
             ],
         );
         rows.push(PlanBuilder::relation_source(deletes.clone()).project(row, schema.clone())?);

@@ -30,7 +30,7 @@ use crate::transaction::declarative::test_utils::{
     create_test_table_with, declarative_append, declarative_append_with, deleted_rows,
     dv_descriptor, imperative_append, inline_dv, lookup_row_values, retain_lookup_relation,
     stage_add, stage_add_row, stage_deleted_rows, stage_new_dv, stage_new_dv_batches,
-    stage_removes, stage_scan_rows,
+    stage_removes, stage_scan_rows, table_files,
 };
 use crate::transaction::{
     CommitFailure, CommittedTransaction, DELETE_ROWS_SCHEMA, ExecutionMode, FILE_ID_SCHEMA, Reads,
@@ -3181,30 +3181,6 @@ fn give_a_deletion_vector(url: &Url, rows: &[u64]) -> Result<()> {
     txn.commit_declarative(&engine, &executor)?
         .unwrap_committed();
     Ok(())
-}
-
-/// The paths of the files under the root of the table at `url`, relative to the root, sorted.
-fn table_files(url: &Url) -> Result<Vec<String>> {
-    let root = url
-        .to_file_path()
-        .map_err(|_| KernelError::generic("Table URL is not a file URL"))?;
-    let mut files = Vec::new();
-    let mut dirs = vec![root.clone()];
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir).map_err(KernelError::from)? {
-            let path = entry.map_err(KernelError::from)?.path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else {
-                let relative = path
-                    .strip_prefix(&root)
-                    .map_err(|e| KernelError::generic(e.to_string()))?;
-                files.push(relative.to_string_lossy().into_owned());
-            }
-        }
-    }
-    files.sort();
-    Ok(files)
 }
 
 /// A table with deletion vectors and the table properties `extra`. Version 1 adds `a.parquet`,

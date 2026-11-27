@@ -531,7 +531,8 @@ pub(crate) fn removes_file_predicate() -> Predicate {
 /// - `mergeable`: whether Kernel can merge T's row deletes into the winner's deletion vector. It is
 ///   true only for `row_delete` against a `dv_update` that restores no row and copies no row. A
 ///   NULL in any of these inputs gives false. `mergeable` doesn't cover overlap. A staged row that
-///   a winner deleted still fails with `Overlap` at commit. Check `overlap` too.
+///   a winner deleted still fails with `Overlap` at commit, unless its `fail_on_overlap` is false.
+///   Check `overlap` too.
 pub static FILE_CONFLICTS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "file_id": STRING,
     not_null "version": LONG,

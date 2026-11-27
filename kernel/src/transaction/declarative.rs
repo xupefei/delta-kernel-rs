@@ -43,7 +43,9 @@ pub static FILE_ID_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "file_id": STRING,
 };
 
-/// Rows that delete rows from a file. This is the schema of [`Transaction::delete_rows_ref`].
+/// Rows that delete rows from a file. This is one of the two schemas of
+/// [`Transaction::delete_rows_ref`]. It is the same as [`DELETE_ROWS_WITH_OVERLAP_SCHEMA`], with
+/// `fail_on_overlap` true in every row.
 ///
 /// `deleted` holds the bytes of a Delta deletion vector's `bitmapData`: the 4-byte magic number
 /// `1681511377`, then the bitmap in the RoaringBitmapArray format. Each value in the bitmap is the
@@ -51,6 +53,20 @@ pub static FILE_ID_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 pub static DELETE_ROWS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "file_id": STRING,
     not_null "deleted": BINARY,
+};
+
+/// Rows that delete rows from a file, with the overlap rule of each row. This is one of the two
+/// schemas of [`Transaction::delete_rows_ref`]. Its columns are those of [`DELETE_ROWS_SCHEMA`],
+/// and `fail_on_overlap`.
+///
+/// `fail_on_overlap` sets what happens when a deleted row is already deleted by the file's
+/// deletion vector. NULL means true. A true value fails the commit with
+/// [`CommitFailure::Overlap`](crate::transaction::CommitFailure::Overlap). A false value merges
+/// the row with no failure.
+pub static DELETE_ROWS_WITH_OVERLAP_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null "file_id": STRING,
+    not_null "deleted": BINARY,
+    nullable "fail_on_overlap": BOOLEAN,
 };
 
 /// What a transaction read, as staged by [`Transaction::reads`].
@@ -335,15 +351,19 @@ impl Transaction<UpdateTable, Declarative> {
     /// Delete rows from files of the table in this transaction. Note that this API can be called
     /// multiple times to delete rows with multiple relations.
     ///
-    /// The expected schema for `rows` is [`DELETE_ROWS_SCHEMA`]:
-    /// one row per file, with the rows that this transaction deletes from it. Leave out the rows
-    /// that the file's deletion vector already deletes. The relation must remain available in the
-    /// executor passed to [`commit_declarative`](Self::commit_declarative) until commit completes.
-    /// Staging does not execute the relation or validate its rows.
+    /// The expected schema for `rows` is [`DELETE_ROWS_SCHEMA`] or
+    /// [`DELETE_ROWS_WITH_OVERLAP_SCHEMA`]: one row per file, with the rows that this transaction
+    /// deletes from it. The relation must remain available in the executor passed to
+    /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
+    /// execute the relation or validate its rows.
+    ///
+    /// Use [`DELETE_ROWS_WITH_OVERLAP_SCHEMA`] to set `fail_on_overlap` for each row, as that
+    /// schema says. With [`DELETE_ROWS_SCHEMA`], every overlap fails. Leave out the rows that the
+    /// file's deletion vector already deletes, unless their `fail_on_overlap` lets them merge.
     ///
     /// At commit, Kernel merges the rows of each file into a new deletion vector of the file. If
-    /// the file's deletion vector already deletes a row of `rows`, the commit returns
-    /// [`CommitResult::Failed`] with
+    /// the file's deletion vector already deletes a row of `rows` that fails on overlap, the commit
+    /// returns [`CommitResult::Failed`] with
     /// [`CommitFailure::Overlap`](crate::transaction::CommitFailure::Overlap), and nothing is
     /// written. The commit needs a plan executor with full capabilities, and a table that enables
     /// deletion vectors.

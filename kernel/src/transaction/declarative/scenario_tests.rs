@@ -21,7 +21,7 @@ use super::test_utils::{
     ConflictCommitter, assert_no_version_written, assert_nothing_staged, commit_actions,
     create_test_table, create_test_table_with, declarative_append, declarative_append_with,
     deleted_rows, imperative_append, inline_dv, removes_ref, stage_add, stage_deleted_rows,
-    stage_new_dv, stage_scan_rows,
+    stage_deleted_rows_with_overlap, stage_new_dv, stage_scan_rows, table_files,
 };
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::committer::{
@@ -173,19 +173,6 @@ fn write_table_properties(url: &Url, version: Version, properties: &[(&str, &str
     block_on(add_commit(url.as_str(), &store, version, body))
         .map_err(|e| KernelError::generic(e.to_string()))?;
     Ok(())
-}
-
-/// Starts a transaction on the latest snapshot of the table at `url`, and stages the deletion of
-/// rows 5 and 7 of `f`.
-fn stage_row_deletes_of_f(
-    url: &Url,
-    engine: &SyncEngine,
-    executor: &ScopedSyncPlanExecutor,
-) -> Result<Transaction<UpdateTable, Declarative>> {
-    let mut txn = declarative_append(url, engine)?;
-    txn.ack_row_tracking_preservation();
-    txn.delete_rows_ref(stage_deleted_rows(executor, "f", &[5, 7])?);
-    Ok(txn)
 }
 
 #[test]
@@ -470,7 +457,7 @@ fn row_deletes_merge_into_the_deletion_vector_and_keep_the_row_ids_of_the_file()
     let (url, _dir) = base_table(&engine, &executor)?;
     let before = add_of(&url, 2, "f")?;
 
-    stage_row_deletes_of_f(&url, &engine, &executor)?
+    stage_row_deletes_of_f_as(&url, &engine, &executor, OverlapColumn::Absent)?
         .commit_declarative(&engine, &executor)?
         .unwrap_committed();
 
@@ -497,42 +484,155 @@ fn row_deletes_merge_into_the_deletion_vector_and_keep_the_row_ids_of_the_file()
     Ok(())
 }
 
-/// A row delete of a row that is already deleted fails with `Overlap`, and writes nothing. The
-/// deletion vector of `f` is {2, 5, 8} in the first case, and {2, 5} after a winner in the second.
+/// The shape of the rows of a row delete in a test.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OverlapColumn {
+    /// The two-column shape, without `fail_on_overlap`.
+    Absent,
+    /// The three-column shape, with `fail_on_overlap` NULL.
+    Null,
+    /// The three-column shape, with `fail_on_overlap` true.
+    True,
+    /// The three-column shape, with `fail_on_overlap` false.
+    False,
+}
+
+impl OverlapColumn {
+    /// Whether an overlap with the deletion vector fails the commit.
+    fn fails_on_overlap(self) -> bool {
+        self != Self::False
+    }
+}
+
+/// Starts a transaction on the latest snapshot of the table at `url`, and stages the deletion of
+/// rows 5 and 7 of `f` in the shape of `column`.
+fn stage_row_deletes_of_f_as(
+    url: &Url,
+    engine: &SyncEngine,
+    executor: &ScopedSyncPlanExecutor,
+    column: OverlapColumn,
+) -> Result<Transaction<UpdateTable, Declarative>> {
+    let mut txn = declarative_append(url, engine)?;
+    txn.ack_row_tracking_preservation();
+    stage_rows_5_and_7_of_f(&mut txn, executor, column)?;
+    Ok(txn)
+}
+
+/// Stages the deletion of rows 5 and 7 of `f` on `txn`, in the shape of `column`.
+fn stage_rows_5_and_7_of_f(
+    txn: &mut Transaction<UpdateTable, Declarative>,
+    executor: &ScopedSyncPlanExecutor,
+    column: OverlapColumn,
+) -> Result<()> {
+    let rows = match column {
+        OverlapColumn::Absent => stage_deleted_rows(executor, "f", &[5, 7])?,
+        OverlapColumn::Null => stage_deleted_rows_with_overlap(executor, "f", &[5, 7], None)?,
+        OverlapColumn::True => stage_deleted_rows_with_overlap(executor, "f", &[5, 7], Some(true))?,
+        OverlapColumn::False => {
+            stage_deleted_rows_with_overlap(executor, "f", &[5, 7], Some(false))?
+        }
+    };
+    txn.delete_rows_ref(rows);
+    Ok(())
+}
+
+/// A row delete of a row that is already deleted fails with `Overlap` and writes nothing, unless
+/// `fail_on_overlap` is false. Then it merges the row. A winner sets the deletion vector of `f` in
+/// each case. If T read `f` before that winner, the commit conflicts, and the retry runs on a
+/// transaction from `get_rebaseable`.
 #[rstest]
-#[case::deletion_vector_already_deletes_the_row(&[2, 5, 8], false)]
-#[case::winner_deletes_the_row_after_t_reads(&[2, 5], true)]
-fn row_delete_of_a_deleted_row_fails_with_overlap_and_writes_nothing(
+#[case::deletion_vector_already_deletes_the_row(&[2, 5, 8], false, OverlapColumn::Absent)]
+#[case::winner_deletes_the_row_after_t_reads(&[2, 5], true, OverlapColumn::Absent)]
+#[case::null_fail_on_overlap(&[2, 5, 8], false, OverlapColumn::Null)]
+#[case::true_fail_on_overlap_after_winner(&[2, 5], true, OverlapColumn::True)]
+#[case::false_fail_on_overlap(&[2, 5, 8], false, OverlapColumn::False)]
+#[case::false_fail_on_overlap_after_winner(&[2, 5], true, OverlapColumn::False)]
+fn row_delete_of_a_deleted_row_depends_on_fail_on_overlap(
     #[case] deleted_before_retry: &[u64],
     #[case] t_reads_before_winner: bool,
+    #[case] column: OverlapColumn,
 ) -> Result<()> {
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
     let (url, _dir) = base_table(&engine, &executor)?;
     let stale = if t_reads_before_winner {
-        Some(stage_row_deletes_of_f(&url, &engine, &executor)?)
+        Some(stage_row_deletes_of_f_as(&url, &engine, &executor, column)?)
     } else {
         None
     };
     commit_f_deletion_vector(&url, &engine, &executor, deleted_before_retry)?;
-    if let Some(stale) = stale {
-        let CommitResult::Conflicted(_) = stale.commit_declarative(&engine, &executor)? else {
-            return Err(KernelError::generic("Expected a conflicted commit").into());
-        };
-    }
-
-    let txn = stage_row_deletes_of_f(&url, &engine, &executor)?;
-    let CommitResult::Failed(failure) = txn.commit_declarative(&engine, &executor)? else {
-        return Err(KernelError::generic("Expected a failed commit").into());
-    };
-    assert_eq!(
-        failure,
-        CommitFailure::Overlap {
-            file_id: "f".to_string()
+    let mut retry = match stale {
+        Some(stale) => {
+            let CommitResult::Conflicted(conflicted) =
+                stale.commit_declarative(&engine, &executor)?
+            else {
+                return Err(KernelError::generic("Expected a conflicted commit").into());
+            };
+            conflicted.get_rebaseable()?
         }
-    );
-    assert_eq!(deleted_rows(&url, &engine, "f")?, deleted_before_retry);
-    assert_no_version_written(&url, 4)
+        None => {
+            let mut txn = declarative_append(&url, &engine)?;
+            txn.ack_row_tracking_preservation();
+            txn
+        }
+    };
+    stage_rows_5_and_7_of_f(&mut retry, &executor, column)?;
+
+    if column.fails_on_overlap() {
+        let CommitResult::Failed(failure) = retry.commit_declarative(&engine, &executor)? else {
+            return Err(KernelError::generic("Expected a failed commit").into());
+        };
+        assert_eq!(
+            failure,
+            CommitFailure::Overlap {
+                file_id: "f".to_string()
+            }
+        );
+        assert_eq!(deleted_rows(&url, &engine, "f")?, deleted_before_retry);
+        assert_no_version_written(&url, 4)
+    } else {
+        retry
+            .commit_declarative(&engine, &executor)?
+            .unwrap_committed();
+        let mut merged = deleted_before_retry.to_vec();
+        merged.extend([5, 7]);
+        merged.sort_unstable();
+        merged.dedup();
+        assert_eq!(deleted_rows(&url, &engine, "f")?, merged);
+        Ok(())
+    }
+}
+
+/// A winner deletes rows 5 and 7 of `f` after T reads it. The retry stages the same rows with
+/// `fail_on_overlap` false, so the merge changes no row of `f`. The commit has no remove or add of
+/// `f`, and writes no deletion vector file.
+#[test]
+fn row_delete_of_rows_that_a_winner_deleted_commits_with_no_deletion_vector_update() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let stale = stage_row_deletes_of_f_as(&url, &engine, &executor, OverlapColumn::False)?;
+    commit_f_deletion_vector(&url, &engine, &executor, &[2, 5, 7])?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+    let mut retry = conflicted.get_rebaseable()?;
+    stage_rows_5_and_7_of_f(&mut retry, &executor, OverlapColumn::False)?;
+    let before = table_files(&url)?;
+
+    let committed = retry
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(committed.commit_version(), 4);
+    assert!(commit_actions(&url, 4, "remove")?.is_empty());
+    assert!(commit_actions(&url, 4, "add")?.is_empty());
+    let mut expected = before;
+    expected.push(format!("_delta_log/{:020}.json", 4));
+    expected.sort();
+    assert_eq!(table_files(&url)?, expected);
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 5, 7]);
+    Ok(())
 }
 
 #[test]
@@ -558,7 +658,7 @@ fn row_deletes_merge_into_the_deletion_vector_of_a_column_mapped_table() -> Resu
     let executor = SyncPlanExecutor::default().get_scoped();
     let (url, _dir) = base_table_with(&[("delta.columnMapping.mode", "name")], &engine, &executor)?;
 
-    stage_row_deletes_of_f(&url, &engine, &executor)?
+    stage_row_deletes_of_f_as(&url, &engine, &executor, OverlapColumn::Absent)?
         .commit_declarative(&engine, &executor)?
         .unwrap_committed();
 
@@ -581,7 +681,7 @@ fn merged_deletion_vector_file_sits_under_the_random_prefix_of_the_table() -> Re
         ],
     )?;
 
-    stage_row_deletes_of_f(&url, &engine, &executor)?
+    stage_row_deletes_of_f_as(&url, &engine, &executor, OverlapColumn::Absent)?
         .commit_declarative(&engine, &executor)?
         .unwrap_committed();
 
@@ -615,13 +715,13 @@ fn row_delete_of_a_file_that_a_winner_changed_commits_on_the_rebuilt_transaction
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
     let (url, _dir) = base_table(&engine, &executor)?;
-    let stale = stage_row_deletes_of_f(&url, &engine, &executor)?;
+    let stale = stage_row_deletes_of_f_as(&url, &engine, &executor, OverlapColumn::Absent)?;
     commit_f_deletion_vector(&url, &engine, &executor, &[2, 3])?;
     let CommitResult::Conflicted(_) = stale.commit_declarative(&engine, &executor)? else {
         return Err(KernelError::generic("Expected a conflicted commit").into());
     };
 
-    stage_row_deletes_of_f(&url, &engine, &executor)?
+    stage_row_deletes_of_f_as(&url, &engine, &executor, OverlapColumn::Absent)?
         .commit_declarative(&engine, &executor)?
         .unwrap_committed();
 
@@ -938,6 +1038,36 @@ fn assert_rebase_carries_a_rule_acknowledgement(
     Ok(())
 }
 
+/// A winner changes the metadata of a row-tracked table. T deletes rows, which needs the
+/// row-tracking acknowledgement. The acknowledgement does not depend on the metadata, so the
+/// rebased transaction carries it and commits.
+#[test]
+fn rebase_carries_the_row_tracking_acknowledgement_across_a_metadata_change() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let stale = stage_row_deletes_of_f_as(&url, &engine, &executor, OverlapColumn::Absent)?;
+    write_actions(
+        &url,
+        3,
+        &[metadata_action(&url, 0, |m| {
+            m["configuration"]["test.changed"] = json!("true");
+            Ok(())
+        })?],
+    )?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    let mut rebased = conflicted.get_rebaseable()?;
+    stage_rows_5_and_7_of_f(&mut rebased, &executor, OverlapColumn::Absent)?;
+    let committed = rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    assert_eq!(committed.commit_version(), 4);
+    Ok(())
+}
+
 /// Fails each scan of the commit file of version 1 with an IO error. The commit reads the winner
 /// facts through the executor that it receives, so only the engine's plan executor, which the
 /// latest snapshot build uses, reads this file.
@@ -1101,7 +1231,7 @@ fn rebase_over_a_winner_with_an_unsupported_reader_feature_fails() -> Result<()>
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
     let (url, _dir) = base_table(&engine, &executor)?;
-    let stale = stage_row_deletes_of_f(&url, &engine, &executor)?;
+    let stale = stage_row_deletes_of_f_as(&url, &engine, &executor, OverlapColumn::Absent)?;
     let mut protocol = commit_actions(&url, 0, "protocol")?
         .into_iter()
         .next()
@@ -1184,7 +1314,7 @@ fn rebased_commit_has_an_in_commit_timestamp_above_the_winner() -> Result<()> {
         &engine,
         &executor,
     )?;
-    let stale = stage_row_deletes_of_f(&url, &engine, &executor)?;
+    let stale = stage_row_deletes_of_f_as(&url, &engine, &executor, OverlapColumn::Absent)?;
     commit_f_deletion_vector(&url, &engine, &executor, &[2, 3])?;
     let winner_timestamp = in_commit_timestamp(&url, &engine, 3)?;
     let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
@@ -1206,7 +1336,7 @@ fn rebase_drops_the_non_file_changes() -> Result<()> {
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
     let (url, _dir) = base_table(&engine, &executor)?;
-    let stale = stage_row_deletes_of_f(&url, &engine, &executor)?
+    let stale = stage_row_deletes_of_f_as(&url, &engine, &executor, OverlapColumn::Absent)?
         .with_domain_metadata("test.domain".to_string(), "{}".to_string())
         .with_domain_metadata_removed("test.removed".to_string())
         .with_transaction_id("test-app".to_string(), 7)

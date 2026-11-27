@@ -46,8 +46,8 @@ use schemas::{
 };
 
 use super::{
-    DELETE_ROWS_CHANGE, DELETE_ROWS_SCHEMA, DV_UPDATE_CHANGE, FILE_ID_SCHEMA, REMOVE_CHANGE,
-    null_except,
+    DELETE_ROWS_CHANGE, DELETE_ROWS_SCHEMA, DELETE_ROWS_WITH_OVERLAP_SCHEMA, DV_UPDATE_CHANGE,
+    FILE_ID_SCHEMA, REMOVE_CHANGE, null_except,
 };
 use crate::engine_data::{GetData, RowVisitor};
 use crate::expressions::{
@@ -420,7 +420,14 @@ fn build_input(
         file_changes.push((relation, REMOVE_CHANGE, "file_id", None));
     }
     for relation in inputs.row_deletes {
-        ensure_input_columns(relation, &DELETE_ROWS_SCHEMA)?;
+        // A relation with `fail_on_overlap` must match `DELETE_ROWS_WITH_OVERLAP_SCHEMA`. Without
+        // the column, the two-column shape applies.
+        let shape = if relation.schema().contains("fail_on_overlap") {
+            &DELETE_ROWS_WITH_OVERLAP_SCHEMA
+        } else {
+            &DELETE_ROWS_SCHEMA
+        };
+        ensure_input_columns(relation, shape)?;
         file_changes.push((relation, DELETE_ROWS_CHANGE, "file_id", Some("deleted")));
     }
     for (new_dvs, files) in inputs.dv_updates {

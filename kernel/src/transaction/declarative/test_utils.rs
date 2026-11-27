@@ -29,8 +29,8 @@ use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{
-    DELETE_ROWS_SCHEMA, Declarative, FILE_ID_SCHEMA, Imperative, Transaction, UpdateTable,
-    UpdateTableOperation,
+    DELETE_ROWS_SCHEMA, DELETE_ROWS_WITH_OVERLAP_SCHEMA, Declarative, FILE_ID_SCHEMA, Imperative,
+    Transaction, UpdateTable, UpdateTableOperation,
 };
 use crate::{
     Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result, Version,
@@ -498,6 +498,28 @@ pub(in crate::transaction) fn stage_deleted_rows(
     executor.execute_and_retain("deletes", plan)
 }
 
+/// Stages a `delete_rows_ref` relation of one row with the `fail_on_overlap` column: the positions
+/// `rows` of `file_id`. `None` stages NULL.
+pub(in crate::transaction) fn stage_deleted_rows_with_overlap(
+    executor: &dyn ScopedPlanExecutor,
+    file_id: &str,
+    rows: &[u64],
+    fail_on_overlap: Option<bool>,
+) -> KernelResult<RelationRef> {
+    let bitmap: RoaringTreemap = rows.iter().copied().collect();
+    let deleted = Scalar::Binary(encode_bitmap_data(&bitmap)?);
+    let fail_on_overlap = match fail_on_overlap {
+        Some(value) => Scalar::from(value),
+        None => Scalar::Null(DataType::BOOLEAN),
+    };
+    let plan = PlanBuilder::values(
+        DELETE_ROWS_WITH_OVERLAP_SCHEMA.clone(),
+        vec![vec![file_id.into(), deleted, fail_on_overlap]],
+    )?
+    .build()?;
+    executor.execute_and_retain("deletes", plan)
+}
+
 /// A deletion vector with the inline `path_or_inline_dv` and `cardinality` deleted rows.
 pub(super) fn dv_descriptor(
     path_or_inline_dv: &str,
@@ -708,6 +730,30 @@ impl Committer for ConflictCommitter {
     ) -> KernelResult<()> {
         Ok(())
     }
+}
+
+/// The paths of the files under the root of the table at `url`, relative to the root, sorted.
+pub(super) fn table_files(url: &Url) -> Result<Vec<String>> {
+    let root = url
+        .to_file_path()
+        .map_err(|_| KernelError::generic("Table URL is not a file URL"))?;
+    let mut files = Vec::new();
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(KernelError::from)? {
+            let path = entry.map_err(KernelError::from)?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let relative = path
+                    .strip_prefix(&root)
+                    .map_err(|e| KernelError::generic(e.to_string()))?;
+                files.push(relative.to_string_lossy().into_owned());
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// Asserts that `txn` stages no change and no reads, and has no retry fingerprint.

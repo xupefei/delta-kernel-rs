@@ -422,6 +422,9 @@ fn input_column_through_a_non_struct_field_fails_with_the_path_error() {
 #[case::row_delete_wrong_bitmap_type("row_delete", SchemaStructPatchBuilder::new()
     .replace("deleted", StructField::nullable("deleted", DataType::STRING)),
     "Unexpected input type at deleted")]
+#[case::row_delete_overlap_wrong_type("row_delete_overlap", SchemaStructPatchBuilder::new()
+    .replace("fail_on_overlap", StructField::nullable("fail_on_overlap", DataType::STRING)),
+    "Unexpected input type at fail_on_overlap")]
 #[case::new_dv_missing_dv("new_dv", SchemaStructPatchBuilder::new().drop("deletionVector"),
     "deletionVector")]
 #[case::new_dv_wrong_path_type("new_dv", SchemaStructPatchBuilder::new()
@@ -449,7 +452,8 @@ fn rejects_missing_or_mistyped_input_columns(
                 .schema
         }
         "remove" => schema_ref! { nullable "file_id": STRING },
-        "row_delete" => schema_ref! { nullable "file_id": STRING, nullable "deleted": BINARY },
+        "row_delete" => row_delete_schema(false),
+        "row_delete_overlap" => row_delete_schema(true),
         "new_dv" => dv_schema.clone(),
         _ => files_schema.clone(),
     };
@@ -460,7 +464,7 @@ fn rejects_missing_or_mistyped_input_columns(
     match input {
         "add" => staged.adds.push(invalid),
         "remove" => staged.removes.push(invalid),
-        "row_delete" => staged.row_deletes.push(invalid),
+        "row_delete" | "row_delete_overlap" => staged.row_deletes.push(invalid),
         "new_dv" => staged.dv_updates.push((invalid, valid_files)),
         _ => staged.dv_updates.push((valid_dvs, invalid)),
     }
@@ -491,6 +495,29 @@ fn scan_row_relation_staged_as_add_fails_on_its_first_unknown_column() -> Kernel
         error.to_string().contains("has column 'deletionVector'"),
         "{error}"
     );
+    Ok(())
+}
+
+/// The schema of a staged row-delete relation, with or without `fail_on_overlap`.
+fn row_delete_schema(with_overlap: bool) -> SchemaRef {
+    if with_overlap {
+        DELETE_ROWS_WITH_OVERLAP_SCHEMA.clone()
+    } else {
+        DELETE_ROWS_SCHEMA.clone()
+    }
+}
+
+#[rstest]
+fn accepts_both_row_delete_shapes(#[values(false, true)] with_overlap: bool) -> KernelResult<()> {
+    let mut staged = StagedRelations::default();
+    staged
+        .row_deletes
+        .push(RelationRef::new("deletes", row_delete_schema(with_overlap)));
+    let checks: CheckList = vec![
+        Box::new(StagedFileFieldsCheck),
+        Box::new(StagedFileOnceCheck),
+    ];
+    build_plan(&staged.inputs(), &checks, &STATS_SCHEMA)?;
     Ok(())
 }
 
