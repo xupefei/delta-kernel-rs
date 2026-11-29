@@ -259,8 +259,8 @@ fn clustering_statistics_identify_failing_physical_column(
                     col!("path"),
                 )
                 .prepend(
-                    StructField::nullable("unused", DataType::STRING),
-                    lit("ignored"),
+                    StructField::nullable("clusteringProvider", DataType::STRING),
+                    lit("liquid"),
                 )
         })?
     } else {
@@ -364,6 +364,7 @@ fn rejects_missing_or_mistyped_input_columns(
     assert!(error.to_string().contains(expected_error), "{error}");
     Ok(())
 }
+
 
 #[rstest]
 fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
