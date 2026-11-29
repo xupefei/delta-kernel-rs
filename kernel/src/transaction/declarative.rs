@@ -5,7 +5,7 @@ mod precommit;
 #[cfg(test)]
 mod scenario_tests;
 #[cfg(test)]
-mod test_utils;
+pub(in crate::transaction) mod test_utils;
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -60,8 +60,8 @@ pub static DELETE_ROWS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// predicate, files or `whole_table`, its commit returns
 /// [`KernelError::InvalidTransactionState`] and writes nothing.
 ///
-/// Kernel stores the reads and does not use them to detect conflicts. Before a commit, the
-/// pre-commit check validates the schema of [`Reads::files`].
+/// When a declarative commit conflicts, the conflict view reads these values to detect conflicts.
+/// Before a commit, the pre-commit check validates the schema of [`Reads::files`].
 ///
 /// [`with_blind_append`]: crate::transaction::TransactionBuilder::with_blind_append
 #[derive(Debug, Clone, Default)]
@@ -70,10 +70,10 @@ pub struct Reads {
     /// the whole table. Set `whole_table` or `files` for that.
     pub predicate: Option<PredicateRef>,
     /// The files that the transaction's scans returned, as rows of [`FILE_ID_SCHEMA`]. `None`
-    /// means that the transaction ran no scan. A predicate needs the files of its scan, so a
-    /// commit with a predicate and no files returns [`KernelError::InvalidTransactionState`]. A
-    /// scan that returned no file gives an empty relation. Kernel reads only `file_id` and
-    /// ignores other columns.
+    /// means that the transaction staged no file list. A whole-table read also has `None`. A
+    /// predicate needs the files of its scan, so a commit with a predicate and no files returns
+    /// [`KernelError::InvalidTransactionState`]. A scan that returned no file gives an empty
+    /// relation. Kernel reads only `file_id` and ignores other columns.
     pub files: Option<RelationRef>,
     /// Whether the transaction read the whole table.
     pub whole_table: bool,
