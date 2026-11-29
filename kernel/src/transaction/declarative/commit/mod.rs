@@ -88,13 +88,17 @@ impl Transaction<UpdateTable, Declarative> {
     /// transaction. A staged file with no live add in that snapshot returns
     /// [`CommitResult::Failed`] with
     /// [`CommitFailure::FileGone`](crate::transaction::CommitFailure::FileGone), and nothing is
-    /// written. Kernel does not check the commits of other writers before it writes. It finds a
-    /// conflict only when the committer rejects the version.
+    /// written. A staged deletion vector update returns
+    /// [`CommitFailure::CannotRebase`](crate::transaction::CommitFailure::CannotRebase), and
+    /// nothing is written, when the deletion vector identity (`storageType`, `pathOrInlineDv` and
+    /// `offset`) or the file size differs from its `existing_data_files` row. Kernel does not check
+    /// the commits of other writers before it writes. It finds a conflict only when the committer
+    /// rejects the version.
     ///
     /// The commit returns [`KernelError::Unsupported`], before it writes, if the transaction stages
     /// a deleted row, connector commit info or a manifest write. It also returns that error for a
-    /// deletion vector update, because Kernel does not yet run the rebase check of one. Before it
-    /// returns, the commit checks each deletion vector update: the file needs a non-negative
+    /// deletion vector update that passes the rebase check. Before it returns, the commit checks
+    /// each deletion vector update: the file needs a non-negative
     /// `numRecords` and a new deletion vector that differs from the current one, and with row
     /// tracking it needs valid row IDs.
     #[instrument(
