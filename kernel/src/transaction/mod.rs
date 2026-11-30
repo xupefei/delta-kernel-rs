@@ -1186,11 +1186,13 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     /// - The committer, which writes the new commits.
     /// - The correlation and operation IDs, the `without_dedup_validation` setting and the
     ///   row-tracking preservation acknowledgement.
+    /// - The column-default, CHECK-constraint and generated-column acknowledgements. They carry
+    ///   over only when the latest snapshot has the same metadata and protocol as this
+    ///   transaction's read snapshot. A winner may have changed those rules, so otherwise the
+    ///   connector acknowledges them again.
     ///
     /// These do not carry over. The connector stages them again:
     /// - Added files, removed files, row deletes and deletion vector updates.
-    /// - The column-default, CHECK-constraint and generated-column acknowledgements. The connector
-    ///   acknowledges them again.
     /// - Reads: the predicate, the read files and the whole-table read.
     /// - Domain metadata changes and `txn` app versions.
     /// - Operation metrics. They describe the staged work.
