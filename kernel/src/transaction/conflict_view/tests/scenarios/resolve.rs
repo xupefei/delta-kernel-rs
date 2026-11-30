@@ -725,38 +725,47 @@ fn resolve_rejects_an_answer_that_breaks_the_contract(
     assert_invalid_state(conflicted.resolve(&checks, &executor), message)
 }
 
-/// The merges that a rebase refuses before the winner rules.
-#[derive(Debug, Clone, Copy)]
-enum RefusedMerge {
-    MergedDomain,
+/// Builds a `merge_domains` plan with one `(domain, configuration)` row for each entry.
+fn domains_of(rows: &[(&str, &str)]) -> KernelResult<PlanBuilder> {
+    let rows = rows
+        .iter()
+        .map(|(domain, configuration)| vec![Scalar::from(*domain), Scalar::from(*configuration)])
+        .collect();
+    PlanBuilder::values(MERGED_DOMAINS_SCHEMA.clone(), rows)
 }
 
-#[rstest]
-#[case::merged_domain(RefusedMerge::MergedDomain, "cannot merge a domain")]
-fn resolve_stops_at_a_refused_merge(
-    #[case] merge: RefusedMerge,
-    #[case] message: &str,
-) -> Result<()> {
-    let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
-    let (url, _dir) = base_table(&engine, &executor)?;
-    let conflicted = conflict_for(
-        &url,
-        &engine,
-        &executor,
-        &scenario_spec(Scenario::DeletesInTwoFiles)?,
-    )?;
-    let checks = match merge {
-        RefusedMerge::MergedDomain => SetChecks {
-            domains: Some(PlanBuilder::values(
-                MERGED_DOMAINS_SCHEMA.clone(),
-                Vec::new(),
-            )?),
-            ..no_violations()?
-        },
-    };
+/// A winner that writes the domain `domain` with `configuration` at `version`.
+fn winner_sets_domain(
+    version: Version,
+    domain: &str,
+    configuration: &str,
+) -> (Version, Vec<Value>) {
+    (
+        version,
+        vec![
+            commit_info(None),
+            json!({"domainMetadata": {
+                "domain": domain,
+                "configuration": configuration,
+                "removed": false
+            }}),
+        ],
+    )
+}
 
-    assert_unsupported(conflicted.resolve(&checks, &executor), message)
+/// A winner that removes the domain `domain` at `version`.
+fn winner_removes_domain(version: Version, domain: &str) -> (Version, Vec<Value>) {
+    (
+        version,
+        vec![
+            commit_info(None),
+            json!({"domainMetadata": {
+                "domain": domain,
+                "configuration": "{}",
+                "removed": true
+            }}),
+        ],
+    )
 }
 
 /// A DV-mode DELETE of `path`, like [`dv_delete_winner`]. Its add also has `numRecords`,
@@ -942,6 +951,312 @@ fn second_resolve_replaces_the_earlier_merge_of_a_file_it_merges(
         }
     );
     assert_no_version_written(&url, 5)
+}
+
+/// `merge_domains` gives the merged value of `d`, which T and the winner at version 3 both set.
+/// The rebased transaction commits that value.
+#[test]
+fn merge_domains_commits_the_merged_value_of_a_domain_both_set() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?
+        .with_domain_metadata("d".to_string(), "{\"t\":1}".to_string());
+    write_winners(
+        &url,
+        &[winner_sets_domain(CONFLICT_VERSION, "d", "{\"w\":1}")],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let checks = SetChecks {
+        domains: Some(domains_of(&[("d", "{\"m\":1}")])?),
+        ..no_violations()?
+    };
+    let rebased = rebased_txn(conflicted.resolve(&checks, &executor))?;
+
+    let committed = rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(committed.commit_version(), 4);
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    assert_eq!(
+        snapshot.reader().get_domain_metadata("d", &engine)?,
+        Some("{\"m\":1}".to_string())
+    );
+    Ok(())
+}
+
+/// Without a merged value, a domain that T sets and a winner writes is a domain conflict. An empty
+/// `merge_domains` plan merges nothing either, and a winner that removes the domain conflicts too.
+#[rstest]
+#[case::without_a_plan(None, false)]
+#[case::with_an_empty_plan(Some(Vec::new()), false)]
+#[case::winner_removes_the_domain(None, true)]
+fn domain_set_by_t_and_a_winner_conflicts_without_a_merged_value(
+    #[case] merged: Option<Vec<(&str, &str)>>,
+    #[case] winner_removes: bool,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?
+        .with_domain_metadata("d".to_string(), "{\"t\":1}".to_string());
+    let winner = if winner_removes {
+        winner_removes_domain(CONFLICT_VERSION, "d")
+    } else {
+        winner_sets_domain(CONFLICT_VERSION, "d", "{\"w\":1}")
+    };
+    write_winners(&url, &[winner]);
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let checks = match merged {
+        Some(rows) => SetChecks {
+            domains: Some(domains_of(&rows)?),
+            ..no_violations()?
+        },
+        None => no_violations()?,
+    };
+
+    let conflict = failed(conflicted.resolve(&checks, &executor))?;
+
+    assert_eq!(conflict.version(), CONFLICT_VERSION);
+    assert_eq!(
+        conflict.kind(),
+        ConflictKind::Winner(WinnerRule::DomainConflict)
+    );
+    Ok(())
+}
+
+/// A domain that T removes can't be merged. The merge is a contract breach, and nothing is written.
+#[test]
+fn merge_of_a_domain_that_t_removes_is_a_contract_breach() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn =
+        stage_t(&url, &engine, &executor, false)?.with_domain_metadata_removed("d".to_string());
+    write_winners(
+        &url,
+        &[winner_sets_domain(CONFLICT_VERSION, "d", "{\"w\":1}")],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let checks = SetChecks {
+        domains: Some(domains_of(&[("d", "{\"m\":1}")])?),
+        ..no_violations()?
+    };
+
+    assert_invalid_state(
+        conflicted.resolve(&checks, &executor),
+        "merges domain 'd', which T and a winner do not both set",
+    )
+}
+
+/// The conflict of a T that sets `d` with the winner at version 3, which changes the metadata and
+/// sets `d`.
+fn metadata_and_domain_winner_conflict(
+    url: &Url,
+    engine: &SyncEngine,
+    executor: &ScopedSyncPlanExecutor,
+) -> Result<ConflictedTransaction<UpdateTable, Declarative>> {
+    let txn = stage_t(url, engine, executor, false)?
+        .with_domain_metadata("d".to_string(), "{\"t\":1}".to_string());
+    let metadata = metadata_action("test-table", &schema_ref! { nullable "id": LONG }, 0);
+    let metadata = serde_json::to_value(metadata).unwrap();
+    write_winners(
+        url,
+        &[(
+            CONFLICT_VERSION,
+            vec![
+                commit_info(None),
+                metadata,
+                json!({"domainMetadata": {"domain": "d", "configuration": "{}", "removed": false}}),
+            ],
+        )],
+    );
+    into_conflicted(txn.commit_declarative(engine, executor)?)
+}
+
+/// The winner rules run before a merge is applied. A metadata winner fails T, even though
+/// `merge_domains` gives a merged value.
+#[test]
+fn merge_domains_does_not_hide_a_winner_rule_conflict() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = metadata_and_domain_winner_conflict(&url, &engine, &executor)?;
+    let checks = SetChecks {
+        domains: Some(domains_of(&[("d", "{\"m\":1}")])?),
+        ..no_violations()?
+    };
+
+    let conflict = failed(conflicted.resolve(&checks, &executor))?;
+
+    assert_eq!(
+        conflict.kind(),
+        ConflictKind::Winner(WinnerRule::MetadataChanged)
+    );
+    Ok(())
+}
+
+/// `resolve` checks the merged domains before the winner rules. A merge of `delta.clustering` is a
+/// contract breach, even when the winner also changes the metadata.
+#[test]
+fn resolve_checks_the_merged_domains_before_the_winner_rules() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = metadata_and_domain_winner_conflict(&url, &engine, &executor)?;
+    let checks = SetChecks {
+        domains: Some(domains_of(&[("delta.clustering", "{}")])?),
+        ..no_violations()?
+    };
+
+    assert_invalid_state(
+        conflicted.resolve(&checks, &executor),
+        "merges the system domain 'delta.clustering'",
+    )
+}
+
+/// What a winner does to a domain.
+#[derive(Clone, Copy)]
+enum DomainWrite {
+    Set,
+    Remove,
+}
+
+/// Each case breaks the contract of `merge_domains`, and nothing is written. T sets `d`. From
+/// version 3, one winner for each entry of `writes` sets or removes `winner_domain`. A winner
+/// writes or removes `d` only in a case that merges `d`.
+#[rstest]
+#[case::system_domain(
+    &[("delta.clustering", "{}")],
+    "w",
+    &[DomainWrite::Set],
+    "merges the system domain 'delta.clustering'"
+)]
+#[case::twice(
+    &[("d", "{\"m\":1}"), ("d", "{\"m\":2}")],
+    "d",
+    &[DomainWrite::Set],
+    "merges domain 'd' more than once"
+)]
+#[case::domain_that_t_does_not_set(
+    &[("x", "{}")],
+    "w",
+    &[DomainWrite::Set],
+    "merges domain 'x', which T and a winner do not both set"
+)]
+#[case::domain_that_no_winner_writes(
+    &[("d", "{\"m\":1}")],
+    "w",
+    &[DomainWrite::Set],
+    "merges domain 'd', which T and a winner do not both set"
+)]
+#[case::domain_that_a_winner_removes(
+    &[("d", "{\"m\":1}")],
+    "d",
+    &[DomainWrite::Remove],
+    "merges domain 'd', which a winner removes"
+)]
+#[case::domain_that_a_later_winner_removes(
+    &[("d", "{\"m\":1}")],
+    "d",
+    &[DomainWrite::Set, DomainWrite::Remove],
+    "merges domain 'd', which a winner removes"
+)]
+#[case::domain_that_a_later_winner_sets_again(
+    &[("d", "{\"m\":1}")],
+    "d",
+    &[DomainWrite::Remove, DomainWrite::Set],
+    "merges domain 'd', which a winner removes"
+)]
+fn resolve_rejects_a_merged_domain_that_breaks_the_contract(
+    #[case] rows: &[(&str, &str)],
+    #[case] winner_domain: &str,
+    #[case] writes: &[DomainWrite],
+    #[case] message: &str,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?
+        .with_domain_metadata("d".to_string(), "{\"t\":1}".to_string());
+    let winners: Vec<_> = (CONFLICT_VERSION..)
+        .zip(writes)
+        .map(|(version, write)| match write {
+            DomainWrite::Set => winner_sets_domain(version, winner_domain, "{\"w\":1}"),
+            DomainWrite::Remove => winner_removes_domain(version, winner_domain),
+        })
+        .collect();
+    write_winners(&url, &winners);
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let checks = SetChecks {
+        domains: Some(domains_of(rows)?),
+        ..no_violations()?
+    };
+
+    assert_invalid_state(conflicted.resolve(&checks, &executor), message)
+}
+
+/// A scoped executor that runs every plan on `inner`, except the `merge_domains` plan of `resolve`.
+/// That plan's rows are replaced by `row`, which holds a NULL. The executor rejects a NULL in a
+/// not-null column, so this reaches the NULL branch of the reader.
+struct NullDomainScope {
+    inner: ScopedSyncPlanExecutor,
+    /// The `(domain, configuration)` row of the replaced plan.
+    row: Vec<Scalar>,
+}
+
+impl PlanExecutor for NullDomainScope {
+    fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
+        if let Operation::QueryPlan(plan) = &op
+            && plan.schema.fields().count() == 2
+            && plan.schema.field("domain").is_some()
+            && plan.schema.field("configuration").is_some()
+        {
+            let schema = schema_ref! {
+                nullable "domain": STRING,
+                nullable "configuration": STRING,
+            };
+            let null_row = PlanBuilder::values(schema, vec![self.row.clone()])?.build()?;
+            return self.inner.execute_op(Operation::QueryPlan(null_row));
+        }
+        self.inner.execute_op(op)
+    }
+}
+
+impl ScopedPlanExecutor for NullDomainScope {
+    fn execute_and_retain(&self, name: &str, plan: Plan) -> KernelResult<RelationRef> {
+        self.inner.execute_and_retain(name, plan)
+    }
+}
+
+/// `merge_domains` declares `domain` and `configuration` as not null, but its row has a NULL in
+/// one of them. The error names the method.
+#[rstest]
+#[case::null_domain(vec![Scalar::Null(DataType::STRING), Scalar::from("{}")])]
+#[case::null_configuration(vec![Scalar::from("d"), Scalar::Null(DataType::STRING)])]
+fn resolve_rejects_a_null_in_a_merged_domain_row(#[case] row: Vec<Scalar>) -> Result<()> {
+    let engine = SyncEngine::new();
+    let scope = NullDomainScope {
+        inner: SyncPlanExecutor::default().get_scoped(),
+        row,
+    };
+    let (url, _dir) = base_table(&engine, &scope.inner)?;
+    let conflicted = conflict_for(
+        &url,
+        &engine,
+        &scope.inner,
+        &scenario_spec(Scenario::DeletesInTwoFiles)?,
+    )?;
+    let checks = SetChecks {
+        domains: Some(domains_of(&[("d", "{}")])?),
+        ..no_violations()?
+    };
+
+    assert_invalid_state(
+        conflicted.resolve(&checks, &scope),
+        "ConflictChecks::merge_domains returns a NULL domain or configuration",
+    )
 }
 
 #[test]

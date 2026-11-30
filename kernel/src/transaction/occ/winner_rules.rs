@@ -35,7 +35,8 @@ pub enum WinnerRule {
     MetadataChanged,
     /// The winner writes a domain that T writes, other than `delta.rowTracking`.
     ///
-    /// Delta Spark exempts `delta.rowTracking`, because a retry assigns T's row IDs again.
+    /// Delta Spark exempts `delta.rowTracking`, because a retry assigns T's row IDs again. A domain
+    /// that `ConflictChecks::merge_domains` merges is exempt too.
     DomainConflict,
     /// The winner writes a `txn` for an app ID that T writes. A writer reads the version of each
     /// app ID that it writes, so these are the app IDs that T reads.
@@ -47,8 +48,8 @@ pub enum WinnerRule {
 /// Returns the earliest winner that breaks a winner rule, and the first rule that it breaks.
 /// `winners` must be in ascending version order.
 ///
-/// A domain in `merged_domains` does not break `DomainConflict`. The caller must already have
-/// merged the winner's value of each such domain into T.
+/// A domain in `merged_domains` does not break `DomainConflict`. The merged value replaces T's
+/// value only after this check.
 pub(crate) fn first_winner_conflict(
     winners: &[WinnerFacts],
     txn: &TxnFacts,

@@ -4,8 +4,12 @@
 //! [`ConflictedTransaction::resolve`] runs the steps in order and stops at the first failure.
 
 mod contract;
+mod domains;
 
 use self::contract::ensure_contract;
+use self::domains::{
+    apply_merged_domains, ensure_merged_domains, exempt_domains, read_merged_domains,
+};
 use crate::expressions::{Expression, col, column_name};
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
 use crate::schema::SchemaRef;
@@ -24,27 +28,31 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     ///
     /// Before step 1, `resolve` applies the guards of base conflict detection to T, for any
     /// `checks`. Next, it refuses T when T provided a row-tracking high-water mark and a winner
-    /// moved the mark. It also refuses any plan of `merge_domains`, even an empty one. Then it
-    /// runs these steps in order, and stops at the first failed step:
+    /// moved the mark. These checks run no plan. It runs [`ConflictChecks::merge_domains`] and
+    /// checks its rows before step 1, because step 1 needs the merged domains. Then it runs these
+    /// steps in order, and stops at the first failed step:
     /// 1. Kernel's winner rules: protocol, metadata, domains, `txn` app IDs and row-tracking
-    ///    backfill. A winner that breaks a rule returns [`Rebase::Failed`]. Then Kernel rejects a
-    ///    manifest commit.
+    ///    backfill. A domain that [`ConflictChecks::merge_domains`] merges does not break the
+    ///    domain rule, because step 4 merges it. A winner that breaks a rule returns
+    ///    [`Rebase::Failed`]. Then Kernel rejects a manifest commit.
     /// 2. The three checks of `checks`. Kernel checks the schema of each plan before it runs it.
     ///    The least winner version fails first, then read-append, read-delete and delete-delete. A
-    ///    violation returns [`Rebase::Failed`].
+    ///    violation returns [`Rebase::Failed`]. Then Kernel checks the row-tracking marks of the
+    ///    winners.
     /// 3. The contract of [`ConflictChecks::delete_delete`]. Each row of
     ///    [`ConflictView::file_conflicts`] must be a violation of the same version and file, or a
     ///    merge of its file. Each merged file must have a row of `file_conflicts`, be mergeable in
     ///    each of its rows, and appear once.
     /// 4. This transaction on the latest snapshot. It keeps its settings, its `txnId`, its commit
-    ///    timestamp, its staged changes and its non-file changes, such as domain metadata and
-    ///    `txn` versions. When it staged read files, its read files are those of
-    ///    [`ConflictView::txn_read_files`]. Its deletion vector merges are the merges of this call.
-    ///    It also keeps each earlier merge whose file this call does not merge. A provided
-    ///    row-tracking high-water mark is kept only when the latest snapshot's mark is not above
-    ///    the read snapshot's. Its column-default, CHECK-constraint and generated-column
-    ///    acknowledgements are kept only when the latest snapshot has the same metadata and
-    ///    protocol as its read snapshot. Otherwise, the connector acknowledges them again.
+    ///    timestamp, its staged changes and its non-file changes, such as `txn` versions. Each
+    ///    merged domain takes its merged configuration in place of T's. When it staged read files,
+    ///    its read files are those of [`ConflictView::txn_read_files`]. Its deletion vector merges
+    ///    are the merges of this call. It also keeps each earlier merge whose file this call does
+    ///    not merge. A provided row-tracking high-water mark is kept only when the latest
+    ///    snapshot's mark is not above the read snapshot's. Its column-default, CHECK-constraint
+    ///    and generated-column acknowledgements are kept only when the latest snapshot has the same
+    ///    metadata and protocol as its read snapshot. Otherwise, the connector acknowledges them
+    ///    again.
     ///
     /// Commit the result with [`Transaction::commit_declarative`] and the same executor scope. If
     /// another winner commits first, that commit returns `Conflicted` again. The commit merges the
@@ -80,9 +88,11 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     ///   not a string.
     /// - `KernelError::Unsupported` when T changes the schema, the table properties or the
     ///   protocol. Kernel cannot apply those changes to another snapshot.
-    /// - `KernelError::Unsupported` when `merge_domains` returns a plan.
     /// - `KernelError::InvalidTransactionState` when the answer of a check breaks the contract of
     ///   step 3, or names a version that is not a winner. Nothing is written.
+    /// - `KernelError::InvalidTransactionState` when `merge_domains` returns a NULL, or merges a
+    ///   `delta.*` domain or a domain twice. It also applies when T and a winner do not both set a
+    ///   merged domain, or when a winner removes it. Nothing is written.
     /// - A schema error when a plan of `checks` has a missing column, a column of another type, a
     ///   nullable column where the schema has a non-null one, or an extra column. The error names
     ///   the method. Nothing is written.
@@ -95,14 +105,11 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     ) -> Result<Rebase> {
         ensure_checkable(&self)?;
         self.ensure_provided_mark_holds()?;
-        if checks.merge_domains(&self, ex)?.is_some() {
-            return Err(KernelError::unsupported(
-                "A rebase cannot merge a domain that T and a winner both set",
-            )
-            .into());
-        }
+        let merged = read_merged_domains(&self, checks, ex)?;
+        ensure_merged_domains(&self, &merged)?;
+        let exempt = exempt_domains(&merged);
 
-        let outcome = check_winners(&self, ex, || {
+        let outcome = check_winners(&self, ex, &exempt, || {
             let read_append = checked_plan(
                 "read_append",
                 checks.read_append(&self, ex)?,
@@ -152,7 +159,8 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
         } else {
             None
         };
-        let (state, mut staged) = self.rebase(read_files)?;
+        let (mut state, mut staged) = self.rebase(read_files)?;
+        apply_merged_domains(&mut state, merged)?;
         staged.dv_merges = Some(dv_merges);
         let rebased = Transaction::with_staging(state, staged);
         Ok(Rebase::Rebased(Box::new(rebased)))

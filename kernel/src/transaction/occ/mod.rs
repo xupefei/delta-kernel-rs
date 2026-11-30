@@ -144,7 +144,7 @@ pub(crate) fn detect_conflicts(
     if view.winner_facts().is_empty() {
         return Ok(None);
     }
-    let outcome = check_winners(view, ex, || {
+    let outcome = check_winners(view, ex, &HashSet::new(), || {
         let plans = FileCheckPlans {
             read_append: read_append(view, ex)?,
             read_delete: read_delete(view, ex)?,
@@ -177,15 +177,17 @@ pub(crate) enum CheckOutcome<T> {
 /// Runs the winner rules, the file-level checks and the row-tracking marks, in that order, and
 /// returns the first failure.
 ///
-/// `file_plans` runs after the winner rules pass, so an engine's plans never run for a T that a
-/// winner rule fails. The caller runs [`ensure_checkable`] first.
+/// `file_plans` runs after the winner rules pass, so the file-level plans never run for a T that a
+/// winner rule fails. `merge_domains` is the one engine plan that the caller runs before this
+/// function, because the domain rule needs its merged domains. The caller runs
+/// [`ensure_checkable`] first.
 pub(crate) fn check_winners<T>(
     view: &dyn ConflictView,
     ex: &dyn ScopedPlanExecutor,
+    merged_domains: &HashSet<String>,
     file_plans: impl FnOnce() -> KernelResult<(FileCheckPlans, T)>,
 ) -> KernelResult<CheckOutcome<T>> {
-    // T merges no domain, so no winner domain is exempt from `DomainConflict`.
-    if let Some(conflict) = winner_rule_conflict(view, &HashSet::new())? {
+    if let Some(conflict) = winner_rule_conflict(view, merged_domains)? {
         return Ok(CheckOutcome::Conflict(conflict));
     }
     let (plans, value) = file_plans()?;
@@ -215,8 +217,8 @@ pub(crate) fn ensure_checkable(view: &dyn ConflictView) -> KernelResult<()> {
 
 /// Returns the first winner that breaks a winner rule, and then rejects a manifest-commit winner.
 ///
-/// A domain in `merged_domains` doesn't break `DomainConflict`. The caller must already have
-/// merged each such domain into T. The caller runs [`ensure_checkable`] first.
+/// A domain in `merged_domains` doesn't break `DomainConflict`. The merged value replaces T's
+/// value only after this check. The caller runs [`ensure_checkable`] first.
 fn winner_rule_conflict(
     view: &dyn ConflictView,
     merged_domains: &HashSet<String>,

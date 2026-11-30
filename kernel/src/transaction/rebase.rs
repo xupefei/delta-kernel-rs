@@ -68,7 +68,9 @@ pub trait ConflictChecks {
     /// Returns an optional plan of the merged configuration of each domain that both T and a
     /// winner set, as rows of [`MERGED_DOMAINS_SCHEMA`].
     ///
-    /// `None` merges no domain, so each such domain conflicts. This is the default.
+    /// `None` and an empty plan merge no domain, so each such domain conflicts. `None` is the
+    /// default. A domain that a plan merges takes the merged configuration. It must be a domain
+    /// that T sets and that no winner removes, and it can't be a `delta.*` domain.
     fn merge_domains(
         &self,
         _view: &dyn ConflictView,
