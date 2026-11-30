@@ -43,9 +43,9 @@ use delta_kernel_derive::internal_api;
 use url::Url;
 
 use super::ir::nodes::{
-    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, Operator,
-    PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll, Values,
-    WriteJson, WriteParquet,
+    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter,
+    LoadDeletionVectors, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
+    ScanParquet, SemiJoin, UnionAll, Values, WriteJson, WriteParquet,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData};
@@ -619,6 +619,25 @@ impl PlanBuilder {
         Ok(self.unary_op_or_absent(schema, prefix_sum))
     }
 
+    /// Append the deletion vector of each row as a new BINARY column named `output`, holding its
+    /// Delta `bitmapData` encoding. See [`LoadDeletionVectors`].
+    ///
+    /// Over an absent input the result stays absent (with the load output schema).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as [`LoadDeletionVectors::try_new`].
+    pub fn load_deletion_vectors(
+        self,
+        table_root: Url,
+        dv_column: impl Into<ColumnName>,
+        output: impl Into<String>,
+    ) -> KernelResult<Self> {
+        let load = LoadDeletionVectors::try_new(self.schema(), table_root, dv_column, output)?;
+        let schema = Arc::clone(&load.schema);
+        Ok(self.unary_op_or_absent(schema, load))
+    }
+
     /// Semi join: emit the `self` (probe) rows that have a match in `build` on the join keys.
     /// Output schema mirrors `self`. Inputs are recorded as `[probe, build]`. See [`SemiJoin`].
     ///
@@ -886,6 +905,13 @@ mod tests {
     fn x_schema() -> SchemaRef {
         schema_ref! {
             nullable "x": LONG,
+        }
+    }
+
+    /// A nullable `dv` column holding a deletion vector descriptor.
+    fn dv_schema() -> SchemaRef {
+        schema_ref! {
+            nullable "dv": (DeletionVectorDescriptor::to_schema()),
         }
     }
 
@@ -1248,6 +1274,8 @@ mod tests {
     #[case::grouped_aggregate(absent_src().aggregate(
         Aggregate::group_by(part_schema(), [column_name!("id")]).max(column_name!("part"))))]
     #[case::prefix_sum(absent_over(x_schema()).prefix_sum(column_name!("x"), "offset"))]
+    #[case::load_deletion_vectors(absent_over(dv_schema())
+    .load_deletion_vectors(Url::parse("memory:///").unwrap(), column_name!("dv"), "bitmap"))]
     #[case::semi_join_absent_build(
         vals(id_schema()).semi_join(absent_src(), [column_name!("id")], [column_name!("id")]))]
     #[case::semi_join_absent_probe(

@@ -24,8 +24,10 @@ use crate::{FileMeta, KernelError, KernelResult};
 /// documenting that operator's semantics, invariants, and output shape.
 ///
 /// An operator that reshapes its rows (a source, projection, aggregation, or file scan) carries a
-/// caller-declared `schema` field holding its output schema. File writes emit [`FILE_META_SCHEMA`]
-/// followed by any configured statistics; see [`WriteParquet`].
+/// caller-declared `schema` field holding its output schema. An operator that appends columns to
+/// its input, such as [`LoadDeletionVectors`], also carries a `schema` field: the input schema
+/// with those columns appended. File writes emit [`FILE_META_SCHEMA`] followed by any configured
+/// statistics; see [`WriteParquet`].
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -45,6 +47,7 @@ pub enum Operator {
     DynamicScan(DynamicScan),
     Aggregate(Aggregate),
     PrefixSum(PrefixSum),
+    LoadDeletionVectors(LoadDeletionVectors),
 
     // === Binary operators (2 inputs) =========================================
     SemiJoin(SemiJoin),
@@ -1293,6 +1296,101 @@ impl PrefixSum {
     }
 }
 
+/// Reads the deletion vector of each input row and appends its deleted row indexes as a BINARY
+/// column. Each value is the `bitmapData` encoding of those row indexes. See
+/// [`BitmapCardinality`](crate::expressions::UnaryExpressionOp::BitmapCardinality).
+///
+/// # Semantics
+///
+/// - Outputs one row per input row, holding the input columns and [`Self::output`]. Row order is
+///   unspecified.
+/// - A NULL descriptor, a NULL ancestor of [`Self::dv_column`], or a descriptor whose fields are
+///   all NULL gives the empty bitmap.
+/// - A NULL `storageType` with another field set, or a NULL in another required field, is a
+///   [`KernelError::DeletionVector`].
+/// - A `u` descriptor resolves against [`Self::table_root`]. A `p` descriptor is an absolute path.
+///   An `i` descriptor is inline. See the
+///   [descriptor schema](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-descriptor-schema).
+/// - The engine reads each DV as [`DeletionVectorDescriptor::read`] does, including its file
+///   checks.
+/// - The engine checks that the bitmap's cardinality equals the descriptor's `cardinality`.
+/// - The engine rejects a bitmap with a position above `i64::MAX`, because the protocol requires a
+///   0 top bit in every key.
+/// - An engine may read a shared DV file once for several rows.
+///
+/// # Errors
+///
+/// - [`KernelError::DeletionVector`] if a DV fails the checks above.
+/// - [`KernelError::Schema`] if an input batch does not match the input schema, or if the node's
+///   schema does not match its input schema with the output field appended.
+/// - [`KernelError::InternalError`] if a `storageType` is not `u`, `i` or `p`. The
+///   `adaptive-metadata-in-dev` feature also accepts `r`.
+/// - Storage errors, as the engine reports them.
+#[derive(Debug, Clone)]
+pub struct LoadDeletionVectors {
+    /// Hierarchical base URL ending in `/`. Relative (`u`) descriptors resolve against it.
+    pub table_root: Url,
+    /// Input column with the [`DeletionVectorDescriptor`] schema. May be nested and nullable.
+    pub dv_column: ColumnName,
+    /// Name of the new top-level, non-nullable BINARY column.
+    pub output: String,
+    /// Input schema with [`Self::output`] appended.
+    pub schema: SchemaRef,
+}
+
+impl LoadDeletionVectors {
+    /// Builds a [`LoadDeletionVectors`] that appends the deletion vector of each row as `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `table_root` is not hierarchical or does not end in `/`, if `dv_column`
+    /// is absent from `input_schema` or does not have the [`DeletionVectorDescriptor`] type, or if
+    /// appending `output` would duplicate a top-level field name (case-insensitive).
+    pub fn try_new(
+        input_schema: &SchemaRef,
+        table_root: Url,
+        dv_column: impl Into<ColumnName>,
+        output: impl Into<String>,
+    ) -> KernelResult<Self> {
+        let output = output.into();
+        let schema =
+            Arc::new(input_schema.add([StructField::not_null(output.clone(), DataType::BINARY)])?);
+        let node = Self {
+            table_root,
+            dv_column: dv_column.into(),
+            output,
+            schema,
+        };
+        node.validate_input(input_schema)?;
+        Ok(node)
+    }
+
+    /// Checks this node against `input_schema`, the schema of the rows it reads.
+    ///
+    /// `try_new` runs this check. The sync executor runs it again, because a node built as a
+    /// struct literal skips `try_new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `table_root` is not hierarchical or does not end in `/`, or if
+    /// `dv_column` is absent from `input_schema` or does not have the
+    /// [`DeletionVectorDescriptor`] type. Returns [`KernelError::Schema`] if `schema` is not
+    /// `input_schema` with a NOT NULL BINARY field named `output` appended.
+    pub fn validate_input(&self, input_schema: &SchemaRef) -> KernelResult<()> {
+        validate_base_url("load deletion vectors", "table_root", &self.table_root)?;
+        validate_dv_column("load deletion vectors", input_schema, &self.dv_column)?;
+        let expected =
+            input_schema.add([StructField::not_null(self.output.clone(), DataType::BINARY)])?;
+        if self.schema.as_ref() != &expected {
+            return Err(KernelError::schema(format!(
+                "load deletion vectors: schema must be the input schema plus NOT NULL BINARY `{}`",
+                self.output
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Performs a semi join between two inputs, `inputs.len() == 2`, the child
 /// nodes are `[probe, build]` in this order. It emits a subset of probe rows;
 /// the build side acts as a filter and never contributes columns. This is
@@ -1750,5 +1848,119 @@ mod tests {
         let input = schema(&[("n", true)]);
         let result = PrefixSum::try_new(input.as_ref(), column_name!("n"), "n");
         assert_result_error_with_message(result, "Duplicate field name");
+    }
+
+    /// Returns an input schema with a top-level `dv` descriptor column, nullable as requested.
+    fn dv_input(nullable: bool) -> SchemaRef {
+        let dv = StructField::new("dv", DeletionVectorDescriptor::to_schema(), nullable);
+        Arc::new(
+            StructType::try_new([StructField::not_null("path", DataType::STRING), dv]).unwrap(),
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::top_level(dv_input(true), column_name!("dv"))]
+    #[case::non_nullable(dv_input(false), column_name!("dv"))]
+    #[case::nested_under_nullable_ancestor(
+        schema_ref! {
+            not_null "path": STRING,
+            nullable "wrapper": {
+                nullable "dv": (DeletionVectorDescriptor::to_schema()),
+            },
+        },
+        column_name!("wrapper.dv"),
+    )]
+    fn load_deletion_vectors_appends_not_null_binary(
+        #[case] input: SchemaRef,
+        #[case] dv_column: ColumnName,
+    ) {
+        let node = LoadDeletionVectors::try_new(
+            &input,
+            Url::parse("memory:///").unwrap(),
+            dv_column.clone(),
+            "bitmap",
+        )
+        .unwrap();
+        let names: Vec<&str> = node.schema.fields().map(|f| f.name().as_str()).collect();
+        assert_eq!(names.last(), Some(&"bitmap"));
+        let field = node.schema.field("bitmap").unwrap();
+        assert_eq!(field.data_type(), &DataType::BINARY);
+        assert!(!field.is_nullable());
+        assert_eq!(node.output, "bitmap");
+        assert_eq!(node.dv_column, dv_column);
+        assert_eq!(node.table_root.as_str(), "memory:///");
+    }
+
+    #[rstest::rstest]
+    #[case::nullable_output(StructField::nullable("bitmap", DataType::BINARY))]
+    #[case::non_binary_output(StructField::not_null("bitmap", DataType::LONG))]
+    fn load_deletion_vectors_struct_literal_rejects_output_field(#[case] output: StructField) {
+        let input = dv_input(true);
+        let node = LoadDeletionVectors {
+            table_root: Url::parse("memory:///").unwrap(),
+            dv_column: column_name!("dv"),
+            output: "bitmap".to_string(),
+            schema: Arc::new(input.add([output]).unwrap()),
+        };
+        let err = node
+            .validate_input(&input)
+            .expect_err("a struct literal with a bad output field must be rejected");
+        assert!(
+            matches!(err.without_backtrace(), KernelError::Schema(_)),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("schema must be the input schema plus NOT NULL BINARY `bitmap`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::missing_dv_column(
+        dv_input(true),
+        column_name!("missing"),
+        "memory:///",
+        "out",
+        "missing"
+    )]
+    #[case::wrong_type(
+        schema_ref! { nullable "dv": LONG },
+        column_name!("dv"),
+        "memory:///",
+        "out",
+        "must have type"
+    )]
+    #[case::duplicate_output(
+        dv_input(true),
+        column_name!("dv"),
+        "memory:///",
+        "DV",
+        "Duplicate field name"
+    )]
+    #[case::table_root_without_trailing_slash(
+        dv_input(true),
+        column_name!("dv"),
+        "memory:///table",
+        "out",
+        "must be hierarchical"
+    )]
+    #[case::non_hierarchical_table_root(
+        dv_input(true),
+        column_name!("dv"),
+        "mailto:someone@example.com",
+        "out",
+        "must be hierarchical"
+    )]
+    fn load_deletion_vectors_rejects_invalid_input(
+        #[case] input: SchemaRef,
+        #[case] dv_column: ColumnName,
+        #[case] table_root: &str,
+        #[case] output: &str,
+        #[case] needle: &str,
+    ) {
+        let table_root = Url::parse(table_root).unwrap();
+        let result = LoadDeletionVectors::try_new(&input, table_root, dv_column, output);
+        assert_result_error_with_message(result, needle);
     }
 }

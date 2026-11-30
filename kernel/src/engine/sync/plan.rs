@@ -267,6 +267,9 @@ impl SyncPlanExecutor {
             }
             Operator::Aggregate(aggregate) => eval_aggregate(&aggregate, &results[inputs[0]]),
             Operator::PrefixSum(prefix_sum) => eval_prefix_sum(&prefix_sum, &results[inputs[0]]),
+            Operator::LoadDeletionVectors(_) => Err(KernelError::unsupported(
+                "SyncPlanExecutor LoadDeletionVectors",
+            )),
             Operator::WriteJson(write) => {
                 self.eval_write_json(&write, inputs.iter().flat_map(|&i| results[i].iter()))
             }

@@ -19,8 +19,9 @@ use crate::expressions::{
     VariadicExpressionOp,
 };
 use crate::plans::ir::nodes::{
-    Agg, Aggregate, DynamicScan, FileType, Filter, Operator, PrefixSum, Project, RelationRef,
-    ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    Agg, Aggregate, DynamicScan, FileType, Filter, LoadDeletionVectors, Operator, PrefixSum,
+    Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson,
+    WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -155,6 +156,7 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::DynamicScan(n) => Op::DynamicScan(n.into()),
             Operator::Aggregate(n) => Op::Aggregate(n.into()),
             Operator::PrefixSum(n) => Op::PrefixSum(n.into()),
+            Operator::LoadDeletionVectors(n) => Op::LoadDeletionVectors(n.into()),
             Operator::WriteJson(n) => Op::WriteJson(n.into()),
             Operator::WriteParquet(n) => Op::WriteParquet(n.into()),
             Operator::SemiJoin(n) => Op::SemiJoin(n.into()),
@@ -345,6 +347,17 @@ impl From<&PrefixSum> for proto_plan::PrefixSumNode {
     fn from(node: &PrefixSum) -> Self {
         proto_plan::PrefixSumNode {
             input: Some((&node.input).into()),
+            output: node.output.clone(),
+            schema: Some(node.schema.as_ref().into()),
+        }
+    }
+}
+
+impl From<&LoadDeletionVectors> for proto_plan::LoadDeletionVectorsNode {
+    fn from(node: &LoadDeletionVectors) -> Self {
+        proto_plan::LoadDeletionVectorsNode {
+            table_root: node.table_root.to_string(),
+            dv_column: Some((&node.dv_column).into()),
             output: node.output.clone(),
             schema: Some(node.schema.as_ref().into()),
         }
@@ -1143,9 +1156,9 @@ mod tests {
         IndirectDataSkippingPredicateEvaluator,
     };
     use crate::plans::ir::nodes::{
-        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, Operator, PrefixSum,
-        Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll,
-        Values, WriteJson, WriteParquet,
+        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, LoadDeletionVectors,
+        Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin,
+        StatsAgg, UnionAll, Values, WriteJson, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::{
@@ -1502,6 +1515,15 @@ mod tests {
         }),
         "prefix_sum"
     )]
+    #[case(
+        Operator::LoadDeletionVectors(LoadDeletionVectors {
+            table_root: Url::parse("memory:///").unwrap(),
+            dv_column: column_name!("dv"),
+            output: "bitmap".to_string(),
+            schema: sample_schema(),
+        }),
+        "load_deletion_vectors"
+    )]
     #[case(Operator::UnionAll(UnionAll), "union_all")]
     #[case(Operator::WriteJson(WriteJson {
         file_path: Url::parse("memory:///out.json").unwrap(), overwrite: false,
@@ -1523,6 +1545,7 @@ mod tests {
             Op::Aggregate(_) => "aggregate",
             Op::SemiJoin(_) => "semi_join",
             Op::PrefixSum(_) => "prefix_sum",
+            Op::LoadDeletionVectors(_) => "load_deletion_vectors",
             Op::UnionAll(_) => "union_all",
             Op::WriteJson(_) => "write_json",
             Op::WriteParquet(_) => "write_parquet",
@@ -1794,6 +1817,21 @@ mod tests {
         let proto = proto_plan::PrefixSumNode::from(&node);
         assert_eq!(proto.input.expect("input").path, ["n"]);
         assert_eq!(proto.output, "offset");
+        assert!(proto.schema.is_some());
+    }
+
+    #[test]
+    fn from_load_deletion_vectors() {
+        let node = LoadDeletionVectors {
+            table_root: Url::parse("memory:///table/").unwrap(),
+            dv_column: column_name!("metadata.dv"),
+            output: "bitmap".to_string(),
+            schema: sample_schema(),
+        };
+        let proto = proto_plan::LoadDeletionVectorsNode::from(&node);
+        assert_eq!(proto.table_root, "memory:///table/");
+        assert_eq!(proto.dv_column.expect("dv column").path, ["metadata", "dv"]);
+        assert_eq!(proto.output, "bitmap");
         assert!(proto.schema.is_some());
     }
 
