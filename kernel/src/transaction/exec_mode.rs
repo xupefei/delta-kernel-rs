@@ -72,6 +72,9 @@ pub struct Declarative {
     // Each pair holds the new DV descriptors and the existing scan files to match against.
     pub(super) dv_updates: Vec<(RelationRef, RelationRef)>,
     pub(super) reads: Option<Reads>,
+    // Rows: `{file_id, fail_on_overlap}`. Each row merges the staged row deletes of its file into
+    // the file's deletion vector.
+    pub(super) dv_merges: Option<RelationRef>,
     // Set by a `Retryable` commit. The next commit fails if the staging has changed.
     pub(super) retry_fingerprint: Option<super::declarative::Fingerprint>,
 }

@@ -1070,7 +1070,8 @@ pub enum CommitFailure {
     /// from the one in its `existing_data_files` row.
     CannotRebase { file_id: String },
     /// A row that `delete_rows_ref` stages for a file is already deleted by the file's current
-    /// deletion vector.
+    /// deletion vector. A rebase merge with `fail_on_overlap` false for the file does not fail on
+    /// that overlap.
     Overlap { file_id: String },
 }
 

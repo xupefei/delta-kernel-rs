@@ -24,7 +24,7 @@ use crate::transaction::rebase::{
     CONFLICT_VIOLATIONS_SCHEMA, ConflictChecks, DV_MERGES_SCHEMA, DeleteDelete,
     MERGED_DOMAINS_SCHEMA, Rebase,
 };
-use crate::transaction::{CommitResult, FILE_ID_SCHEMA};
+use crate::transaction::{CommitFailure, CommitResult, FILE_ID_SCHEMA};
 use crate::unit_test_utils::metadata_action;
 use crate::{
     Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize, FilteredEngineData,
@@ -145,13 +145,26 @@ fn violation_rows(rows: &[(i64, &str)]) -> KernelResult<PlanBuilder> {
 
 /// The rows of a `DV_MERGES_SCHEMA` relation: one `(file_id, fail_on_overlap)` row for each entry.
 fn merges_of(rows: &[(&str, bool)]) -> KernelResult<PlanBuilder> {
+    merges_with_nullability(rows, false)
+}
+
+/// Like [`merges_of`]. When `not_null` is true, the plan declares `fail_on_overlap` as not null.
+fn merges_with_nullability(rows: &[(&str, bool)], not_null: bool) -> KernelResult<PlanBuilder> {
+    let schema = if not_null {
+        schema_ref! {
+            not_null "file_id": STRING,
+            not_null "fail_on_overlap": BOOLEAN,
+        }
+    } else {
+        DV_MERGES_SCHEMA.clone()
+    };
     let rows = rows
         .iter()
         .map(|(file_id, fail_on_overlap)| {
             vec![Scalar::from(*file_id), Scalar::Boolean(*fail_on_overlap)]
         })
         .collect();
-    PlanBuilder::values(DV_MERGES_SCHEMA.clone(), rows)
+    PlanBuilder::values(schema, rows)
 }
 
 /// Returns the conflict of a `Rebase::Failed`, or an error for another result.
@@ -288,11 +301,13 @@ fn resolve_rejects_snapshot_isolation_before_an_unreadable_winner_file() -> Resu
     )
 }
 
-/// A scoped executor that runs its plans on `inner` and records each plan. Setup runs on `inner`.
-/// The conflict relations must live in the scope that runs the checks.
+/// A scoped executor that runs its plans on `inner` and records each plan, and the name of each
+/// retained relation. Setup runs on `inner`. The conflict relations must live in the scope that
+/// runs the checks.
 struct RecordingScope {
     inner: ScopedSyncPlanExecutor,
     plans: Mutex<Vec<String>>,
+    retained: Mutex<Vec<String>>,
 }
 
 impl RecordingScope {
@@ -300,7 +315,25 @@ impl RecordingScope {
         Self {
             inner,
             plans: Mutex::new(Vec::new()),
+            retained: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Returns how many relations were retained with the name `name`.
+    fn retains_of(&self, name: &str) -> usize {
+        let retained = self
+            .retained
+            .lock()
+            .expect("the retain log is not poisoned");
+        retained.iter().filter(|retained| *retained == name).count()
+    }
+
+    /// Returns how many plans ran.
+    fn plan_count(&self) -> usize {
+        self.plans
+            .lock()
+            .expect("the plan log is not poisoned")
+            .len()
     }
 
     /// Returns how many recorded plans hold `probe`.
@@ -330,6 +363,10 @@ impl PlanExecutor for RecordingScope {
 impl ScopedPlanExecutor for RecordingScope {
     fn execute_and_retain(&self, name: &str, plan: Plan) -> KernelResult<RelationRef> {
         self.record(&plan);
+        self.retained
+            .lock()
+            .expect("the retain log is not poisoned")
+            .push(name.to_string());
         self.inner.execute_and_retain(name, plan)
     }
 }
@@ -420,6 +457,30 @@ fn resolve_runs_each_engine_plan_once() -> Result<()> {
     assert_eq!(scope.runs_of(READ_DELETE_PROBE), 1);
     assert_eq!(scope.runs_of(VIOLATIONS_PROBE), 1);
     assert_eq!(scope.runs_of(MERGES_PROBE), 1);
+    Ok(())
+}
+
+/// A first `resolve` retains its merges once, and the rebased transaction keeps that relation.
+#[test]
+fn first_resolve_retains_its_merges_once() -> Result<()> {
+    let engine = SyncEngine::new();
+    let scope = RecordingScope::new(SyncPlanExecutor::default().get_scoped());
+    let (url, _dir) = base_table(&engine, &scope.inner)?;
+    let conflicted = conflict_for(
+        &url,
+        &engine,
+        &scope.inner,
+        &scenario_spec(Scenario::DeletesInTwoFiles)?,
+    )?;
+    let checks = SetChecks {
+        merges: Some(merges_of(&[("f", true)])?),
+        ..no_violations()?
+    };
+
+    rebased_txn(conflicted.resolve(&checks, &scope))?;
+
+    assert_eq!(scope.retains_of("merges"), 1);
+    assert_eq!(scope.retains_of("dv_merges"), 0);
     Ok(())
 }
 
@@ -667,12 +728,10 @@ fn resolve_rejects_an_answer_that_breaks_the_contract(
 /// The merges that a rebase refuses before the winner rules.
 #[derive(Debug, Clone, Copy)]
 enum RefusedMerge {
-    DeletionVector,
     MergedDomain,
 }
 
 #[rstest]
-#[case::deletion_vector(RefusedMerge::DeletionVector, "cannot merge a deletion vector")]
 #[case::merged_domain(RefusedMerge::MergedDomain, "cannot merge a domain")]
 fn resolve_stops_at_a_refused_merge(
     #[case] merge: RefusedMerge,
@@ -688,10 +747,6 @@ fn resolve_stops_at_a_refused_merge(
         &scenario_spec(Scenario::DeletesInTwoFiles)?,
     )?;
     let checks = match merge {
-        RefusedMerge::DeletionVector => SetChecks {
-            merges: Some(merges_of(&[("f", false)])?),
-            ..no_violations()?
-        },
         RefusedMerge::MergedDomain => SetChecks {
             domains: Some(PlanBuilder::values(
                 MERGED_DOMAINS_SCHEMA.clone(),
@@ -702,6 +757,191 @@ fn resolve_stops_at_a_refused_merge(
     };
 
     assert_unsupported(conflicted.resolve(&checks, &executor), message)
+}
+
+/// A DV-mode DELETE of `path`, like [`dv_delete_winner`]. Its add also has `numRecords`,
+/// `baseRowId` and `defaultRowCommitVersion`. A deletion vector merge reads `numRecords`.
+fn dv_delete_winner_with_num_records(
+    path: &str,
+    before: Option<&[u64]>,
+    after: &[u64],
+) -> Result<Vec<Value>> {
+    let mut winner = dv_delete_winner(path, before, after, false)?;
+    for action in &mut winner {
+        if let Some(add) = action.get_mut("add") {
+            add["stats"] = json!(json!({"numRecords": 10}).to_string());
+            add["baseRowId"] = json!(0);
+            add["defaultRowCommitVersion"] = json!(1);
+        }
+    }
+    Ok(winner)
+}
+
+/// Builds the conflict of T on [`Scenario::OverlapsTheDelete`]. The winner at version 3 has
+/// `numRecords`.
+fn overlap_conflict(
+    url: &Url,
+    engine: &SyncEngine,
+    executor: &ScopedSyncPlanExecutor,
+) -> Result<ConflictedTransaction<UpdateTable, Declarative>> {
+    let mut spec = scenario_spec(Scenario::OverlapsTheDelete)?;
+    spec.winners = vec![(
+        3,
+        dv_delete_winner_with_num_records("f", Some(&[2]), &[2, 5, 8])?,
+    )];
+    conflict_for(url, engine, executor, &spec)
+}
+
+/// `Scenario::OverlapsTheDelete` with `fail_on_overlap` false: the commit merges T's rows into
+/// the deletion vector.
+#[test]
+fn merge_without_fail_on_overlap_merges_the_overlapping_row() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = overlap_conflict(&url, &engine, &executor)?;
+    let checks = SetChecks {
+        merges: Some(merges_of(&[("f", false)])?),
+        ..no_violations()?
+    };
+    let rebased = rebased_txn(conflicted.resolve(&checks, &executor))?;
+
+    let committed = rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(committed.commit_version(), 4);
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 5, 7, 8]);
+    Ok(())
+}
+
+/// The rows of a `DV_MERGES_SCHEMA` relation with one merge of `file_id`, whose
+/// `fail_on_overlap` is `fail_on_overlap`.
+fn merge_of(file_id: &str, fail_on_overlap: Scalar) -> KernelResult<PlanBuilder> {
+    PlanBuilder::values(
+        DV_MERGES_SCHEMA.clone(),
+        vec![vec![Scalar::from(file_id), fail_on_overlap]],
+    )
+}
+
+/// `Scenario::OverlapsTheDelete` with `fail_on_overlap` true, or NULL, which means true. The commit
+/// fails on the row that the winner deleted.
+#[rstest]
+#[case::true_value(Scalar::from(true))]
+#[case::null_value(Scalar::null(DataType::BOOLEAN))]
+fn merge_that_fails_on_overlap_fails_the_commit_on_the_overlap(
+    #[case] fail_on_overlap: Scalar,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = overlap_conflict(&url, &engine, &executor)?;
+    let checks = SetChecks {
+        merges: Some(merge_of("f", fail_on_overlap)?),
+        ..no_violations()?
+    };
+    let rebased = rebased_txn(conflicted.resolve(&checks, &executor))?;
+
+    let CommitResult::Failed(failure) = rebased.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a failed commit").into());
+    };
+
+    assert_eq!(
+        failure,
+        CommitFailure::Overlap {
+            file_id: "f".to_string()
+        }
+    );
+    assert_no_version_written(&url, 4)
+}
+
+/// The second `resolve` keeps the `false` merge of the first one for `f`. The second answer does
+/// not merge `f`, so the commit merges `f` with `false`. The two answers can declare
+/// `fail_on_overlap` with different nullability, and the second `resolve` unions them.
+#[rstest]
+#[case::no_second_answer(false, None)]
+#[case::not_null_first(true, Some(false))]
+#[case::nullable_first(false, Some(true))]
+fn second_resolve_keeps_the_earlier_merge_of_a_file_it_does_not_merge(
+    #[case] first_not_null: bool,
+    #[case] second_not_null: Option<bool>,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = overlap_conflict(&url, &engine, &executor)?;
+    let first = SetChecks {
+        merges: Some(merges_with_nullability(&[("f", false)], first_not_null)?),
+        ..no_violations()?
+    };
+    let rebased = rebased_txn(conflicted.resolve(&first, &executor))?;
+    // The winner at version 4 deletes row 0 of `g`, a file that T does not change.
+    write_winners(&url, &[(4, dv_delete_winner("g", None, &[0], false)?)]);
+    let conflicted = into_conflicted(rebased.commit_declarative(&engine, &executor)?)?;
+    let second = match second_not_null {
+        Some(not_null) => SetChecks {
+            merges: Some(merges_with_nullability(&[], not_null)?),
+            ..no_violations()?
+        },
+        None => no_violations()?,
+    };
+
+    let rebased = rebased_txn(conflicted.resolve(&second, &executor))?;
+
+    let committed = rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    assert_eq!(committed.commit_version(), 5);
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 5, 7, 8]);
+    Ok(())
+}
+
+/// The second `resolve` merges `f` with `fail_on_overlap` true, or NULL, which means true. The
+/// merge replaces the `false` merge of the first one, so the commit fails on the overlap of row 5.
+///
+/// A NULL merge must not leave the `false` merge of the first call in the lookup. The lookup takes
+/// the first non-NULL value of each file, so the `false` would win.
+#[rstest]
+#[case::true_value(Scalar::from(true))]
+#[case::null_value(Scalar::null(DataType::BOOLEAN))]
+fn second_resolve_replaces_the_earlier_merge_of_a_file_it_merges(
+    #[case] fail_on_overlap: Scalar,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = overlap_conflict(&url, &engine, &executor)?;
+    let first = SetChecks {
+        merges: Some(merges_of(&[("f", false)])?),
+        ..no_violations()?
+    };
+    let rebased = rebased_txn(conflicted.resolve(&first, &executor))?;
+    // The winner at version 4 changes the deletion vector of `f`, so `f` conflicts with T.
+    write_winners(
+        &url,
+        &[(
+            4,
+            dv_delete_winner_with_num_records("f", Some(&[2, 5, 8]), &[2, 5, 8, 9])?,
+        )],
+    );
+    let conflicted = into_conflicted(rebased.commit_declarative(&engine, &executor)?)?;
+    let second = SetChecks {
+        merges: Some(merge_of("f", fail_on_overlap)?),
+        ..no_violations()?
+    };
+    let rebased = rebased_txn(conflicted.resolve(&second, &executor))?;
+
+    let CommitResult::Failed(failure) = rebased.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a failed commit").into());
+    };
+
+    assert_eq!(
+        failure,
+        CommitFailure::Overlap {
+            file_id: "f".to_string()
+        }
+    );
+    assert_no_version_written(&url, 5)
 }
 
 #[test]
@@ -860,13 +1100,15 @@ fn resolve_in_another_scope_fails_with_the_executor_error() -> Result<()> {
     )
 }
 
-/// A provided row-tracking mark fails the rebase when a winner moves the table's mark.
+/// A provided row-tracking mark fails the rebase when a winner moves the table's mark. `resolve`
+/// refuses it before it runs a plan.
 #[test]
 fn resolve_rejects_a_provided_mark_that_a_winner_moved() -> Result<()> {
     let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
-    let (url, _dir) = base_table(&engine, &executor)?;
-    let txn = stage_t(&url, &engine, &executor, false)?.with_row_tracking_high_water_mark(25)?;
+    let scope = RecordingScope::new(SyncPlanExecutor::default().get_scoped());
+    let executor = &scope.inner;
+    let (url, _dir) = base_table(&engine, executor)?;
+    let txn = stage_t(&url, &engine, executor, false)?.with_row_tracking_high_water_mark(25)?;
     write_winners(
         &url,
         &[(
@@ -881,13 +1123,15 @@ fn resolve_rejects_a_provided_mark_that_a_winner_moved() -> Result<()> {
             ],
         )],
     );
-    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, executor)?)?;
 
     assert_unsupported(
-        conflicted.resolve(&FileLevelChecks, &executor),
+        conflicted.resolve(&FileLevelChecks, &scope),
         "T provided the row-tracking high-water mark 25, but a winning commit moved the \
          mark to 30",
-    )
+    )?;
+    assert_eq!(scope.plan_count(), 0);
+    Ok(())
 }
 
 /// A provided mark holds when a winner writes the read snapshot's mark again.

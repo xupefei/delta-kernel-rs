@@ -47,6 +47,10 @@ const LIVE_ADDS_NAME: &str = "live_adds";
 pub(super) const PARSED_STATS_NAME: &str = "parsed_stats";
 /// The name of the lookup relation in the executor.
 const LOOKUP_RELATION_NAME: &str = "staged_file_lookup";
+/// The input column that holds `fail_on_overlap` from a merge. The merge has its own column, so
+/// the aggregate does not mix it with the staged value. A shared column would give a result that
+/// depends on the row order.
+const MERGE_FAIL_ON_OVERLAP_NAME: &str = "merge_fail_on_overlap";
 
 /// The rows of the lookup relation: one row per staged file.
 ///
@@ -54,7 +58,8 @@ const LOOKUP_RELATION_NAME: &str = "staged_file_lookup";
 /// - `change`: the staged change, `remove`, `delete_rows` or `dv_update`.
 /// - `deleted`: the deleted rows of a `delete_rows` change, as the bytes of a DV `bitmapData`.
 /// - `fail_on_overlap`: whether a `delete_rows` change fails when it deletes a row that the file's
-///   current deletion vector already deletes. Always true. The merge reads a NULL value as true.
+///   current deletion vector already deletes. It is the merge's value when the file has a merge
+///   row, and otherwise true. The merge reads a NULL value as true.
 /// - `num_records`: the executor's parse of the live add's `stats.numRecords`, or null when the
 ///   stats have none. The parse may coerce a value, for example `5.7` to 5 or `"10"` to 10, and one
 ///   `stats` that fails to parse makes the column null in its whole batch. Nothing in the commit
@@ -100,6 +105,9 @@ pub(super) fn retain_lookup(
 ) -> Result<RelationRef> {
     let schema = input_schema()?;
     let mut inputs = staged_rows(staged, &schema)?;
+    if let Some(merges) = &staged.dv_merges {
+        inputs.push(merge_rows(merges, staged, &schema)?);
+    }
     let scan = Arc::clone(snapshot).scan_builder().build()?;
     // The scan gives no plan only for a statically false predicate, and this scan has no
     // predicate. With no plan, no staged file has a live add, and `check_lookup` reports the
@@ -120,11 +128,18 @@ pub(super) fn retain_lookup(
             aggs.aggregate_as(Agg::count(column_name!("path")), LIVE_ADDS_NAME)
         })?
         .project(
-            Expression::struct_from(
-                STAGED_FILE_LOOKUP_SCHEMA
-                    .fields()
-                    .map(|field| Expression::column([field.name().as_str()])),
-            ),
+            Expression::struct_from(STAGED_FILE_LOOKUP_SCHEMA.fields().map(|field| {
+                match field.name().as_str() {
+                    // A NULL merge value falls back to the staged value, and then to true. So a
+                    // NULL `fail_on_overlap` means true.
+                    "fail_on_overlap" => Expression::coalesce([
+                        col!(MERGE_FAIL_ON_OVERLAP_NAME),
+                        col!("fail_on_overlap"),
+                        lit(true),
+                    ]),
+                    name => Expression::column([name]),
+                }
+            })),
             STAGED_FILE_LOOKUP_SCHEMA.clone(),
         )?
         .build()?;
@@ -472,14 +487,39 @@ fn has_non_negative_num_records(stats: Option<&str>) -> bool {
 }
 
 /// The schema of the input rows of the lookup. It has every column of
-/// [`STAGED_FILE_LOOKUP_SCHEMA`] except `live_adds`, which the aggregate counts. Every column is
-/// nullable, because the staged rows and the live adds set different columns.
+/// [`STAGED_FILE_LOOKUP_SCHEMA`] except `live_adds`, which the aggregate counts. It also has the
+/// merge column. Every column is nullable, because each kind of row sets different columns.
 fn input_schema() -> KernelResult<SchemaRef> {
     let fields = STAGED_FILE_LOOKUP_SCHEMA
         .fields()
         .filter(|field| field.name() != LIVE_ADDS_NAME)
-        .map(|field| StructField::nullable(field.name(), field.data_type().clone()));
+        .map(|field| StructField::nullable(field.name(), field.data_type().clone()))
+        .chain([StructField::nullable(
+            MERGE_FAIL_ON_OVERLAP_NAME,
+            DataType::BOOLEAN,
+        )]);
     Ok(Arc::new(StructType::try_new(fields)?))
+}
+
+/// Builds one input row per merge of a staged file. The row sets `file_id` and
+/// `merge_fail_on_overlap`. The semi-join drops a merge of a file that T does not stage.
+fn merge_rows(
+    merges: &RelationRef,
+    staged: &Declarative,
+    schema: &SchemaRef,
+) -> KernelResult<PlanBuilder> {
+    let row = lookup_row(
+        schema,
+        col!(FILE_ID_NAME),
+        vec![(MERGE_FAIL_ON_OVERLAP_NAME, col!("fail_on_overlap"))],
+    );
+    PlanBuilder::relation_source(merges.clone())
+        .semi_join(
+            staged_file_ids(staged)?,
+            [column_name!(FILE_ID_NAME)],
+            [column_name!(FILE_ID_NAME)],
+        )?
+        .project(row, schema.clone())
 }
 
 /// Builds one input row per staged change. Each row sets `file_id` and the columns of its change,

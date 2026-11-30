@@ -19,6 +19,7 @@ use precommit::{
 };
 
 use super::file_actions::validate_add_file_partition_keys;
+use super::rebase::DV_MERGES_SCHEMA;
 use super::{
     CommitResult, CreateTable, Declarative, Transaction, UpdateTable, mandatory_add_file_schema,
 };
@@ -100,6 +101,7 @@ pub(super) struct Fingerprint {
     row_deletes: Vec<String>,
     dv_updates: Vec<(String, String)>,
     reads: ReadsFingerprint,
+    dv_merges: Option<String>,
     operation_metrics: Option<HashMap<String, Option<String>>>,
     user_domain_metadata: Vec<DomainMetadata>,
     system_domain_metadata: Vec<DomainMetadata>,
@@ -133,6 +135,7 @@ impl<S> Transaction<S, Declarative> {
                     partition_value_options: reads.partition_value_options.clone(),
                 })
                 .unwrap_or_default(),
+            dv_merges: staged.dv_merges.as_ref().map(relation_id),
             operation_metrics: state.operation_metrics.clone(),
             user_domain_metadata: state.user_domain_metadata_additions.clone(),
             system_domain_metadata: state.system_domain_metadata_additions.clone(),
@@ -179,6 +182,9 @@ impl<S> Transaction<S, Declarative> {
         let staged = &self.staged_data_changes;
         if let Some(files) = staged.reads.as_ref().and_then(|reads| reads.files.as_ref()) {
             precommit::ensure_input_columns(files, &FILE_ID_SCHEMA)?;
+        }
+        if let Some(merges) = &staged.dv_merges {
+            precommit::ensure_input_columns(merges, &DV_MERGES_SCHEMA)?;
         }
         let checks = self.file_action_checks()?;
         let inputs = StagedInputs {
@@ -345,8 +351,11 @@ impl Transaction<UpdateTable, Declarative> {
     /// the file's deletion vector already deletes a row of `rows`, the commit returns
     /// [`CommitResult::Failed`] with
     /// [`CommitFailure::Overlap`](crate::transaction::CommitFailure::Overlap), and nothing is
-    /// written. The commit needs a plan executor with full capabilities, and a table that enables
-    /// deletion vectors.
+    /// written. A rebase merge with `fail_on_overlap` false for the file does not fail on that
+    /// overlap, as [`ConflictedTransaction::resolve`] says. The commit needs a plan executor with
+    /// full capabilities, and a table that enables deletion vectors.
+    ///
+    /// [`ConflictedTransaction::resolve`]: crate::transaction::ConflictedTransaction::resolve
     pub fn delete_rows_ref(&mut self, rows: RelationRef) {
         self.staged_data_changes.row_deletes.push(rows);
     }

@@ -6,9 +6,11 @@
 mod contract;
 
 use self::contract::ensure_contract;
-use crate::plans::{Operation, PlanBuilder, RelationRef, ScopedPlanExecutor};
+use crate::expressions::{Expression, col, column_name};
+use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
 use crate::schema::SchemaRef;
 use crate::transaction::conflict_view::ConflictView;
+use crate::transaction::declarative::FILE_ID_NAME;
 use crate::transaction::occ::{CheckOutcome, FileCheckPlans, check_winners, ensure_checkable};
 use crate::transaction::rebase::{
     CONFLICT_VIOLATIONS_SCHEMA, ConflictChecks, DV_MERGES_SCHEMA, DeleteDelete, Rebase,
@@ -37,14 +39,19 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     /// 4. This transaction on the latest snapshot. It keeps its settings, its `txnId`, its commit
     ///    timestamp, its staged changes and its non-file changes, such as domain metadata and
     ///    `txn` versions. When it staged read files, its read files are those of
-    ///    [`ConflictView::txn_read_files`]. A provided row-tracking high-water mark is kept only
-    ///    when the latest snapshot's mark is not above the read snapshot's. Its column-default,
-    ///    CHECK-constraint and generated-column acknowledgements are kept only when the latest
-    ///    snapshot has the same metadata and protocol as its read snapshot. Otherwise, the
-    ///    connector acknowledges them again.
+    ///    [`ConflictView::txn_read_files`]. Its deletion vector merges are the merges of this call.
+    ///    It also keeps each earlier merge whose file this call does not merge. A provided
+    ///    row-tracking high-water mark is kept only when the latest snapshot's mark is not above
+    ///    the read snapshot's. Its column-default, CHECK-constraint and generated-column
+    ///    acknowledgements are kept only when the latest snapshot has the same metadata and
+    ///    protocol as its read snapshot. Otherwise, the connector acknowledges them again.
     ///
     /// Commit the result with [`Transaction::commit_declarative`] and the same executor scope. If
-    /// another winner commits first, that commit returns `Conflicted` again.
+    /// another winner commits first, that commit returns `Conflicted` again. The commit merges the
+    /// rows of each staged row delete into the deletion vector of its file. The merge uses the
+    /// `fail_on_overlap` of each merge row. A `fail_on_overlap` of true can still return
+    /// `CommitFailure::Overlap` after `resolve` returns `Rebased`. The commit merges into the
+    /// deletion vector that is current at commit time.
     ///
     /// # Errors
     ///
@@ -73,8 +80,7 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     ///   not a string.
     /// - `KernelError::Unsupported` when T changes the schema, the table properties or the
     ///   protocol. Kernel cannot apply those changes to another snapshot.
-    /// - `KernelError::Unsupported` when `merge_domains` returns a plan, or when `delete_delete`
-    ///   merges a file that passes the contract of step 3.
+    /// - `KernelError::Unsupported` when `merge_domains` returns a plan.
     /// - `KernelError::InvalidTransactionState` when the answer of a check breaks the contract of
     ///   step 3, or names a version that is not a winner. Nothing is written.
     /// - A schema error when a plan of `checks` has a missing column, a column of another type, a
@@ -110,8 +116,13 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
             let DeleteDelete { violations, merges } = checks.delete_delete(&self, ex)?;
             let violations =
                 checked_plan("delete_delete", violations, &CONFLICT_VIOLATIONS_SCHEMA)?;
+            // An engine plan may declare a not-null `fail_on_overlap`. The projection gives the
+            // merges of every call one schema, so a later call can union them.
             let merges = match merges {
-                Some(merges) => checked_plan("delete_delete", merges, &DV_MERGES_SCHEMA)?,
+                Some(merges) => checked_plan("delete_delete", merges, &DV_MERGES_SCHEMA)?.project(
+                    Expression::struct_from([col!(FILE_ID_NAME), col!("fail_on_overlap")]),
+                    DV_MERGES_SCHEMA.clone(),
+                )?,
                 None => PlanBuilder::values(DV_MERGES_SCHEMA.clone(), Vec::new())?,
             };
             // Each engine plan runs once. The checks below read its retained relation.
@@ -130,18 +141,46 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
 
         let merges = ex.execute_and_retain("merges", merges.build()?)?;
         ensure_contract(&self, ex, violations, merges.clone())?;
-        // The contract runs first, so a breach is reported before a merge is refused.
-        ensure_no_merges(merges, ex)?;
 
+        let dv_merges = accumulate_merges(
+            ex,
+            merges,
+            self.transaction.staged_data_changes.dv_merges.clone(),
+        )?;
         let read_files = if self.txn().has_read_files() {
             Some(self.txn_read_files(ex)?)
         } else {
             None
         };
-        let (state, staged) = self.rebase(read_files)?;
+        let (state, mut staged) = self.rebase(read_files)?;
+        staged.dv_merges = Some(dv_merges);
         let rebased = Transaction::with_staging(state, staged);
         Ok(Rebase::Rebased(Box::new(rebased)))
     }
+}
+
+/// Returns the merges of this call: `merges`, and each merge of `earlier` whose file `merges` does
+/// not merge. `earlier` holds the merges of an earlier call on the same transaction. Both have the
+/// schema [`DV_MERGES_SCHEMA`].
+///
+/// Without `earlier`, the result is `merges` itself, so a first call retains its merges once.
+fn accumulate_merges(
+    ex: &dyn ScopedPlanExecutor,
+    merges: RelationRef,
+    earlier: Option<RelationRef>,
+) -> KernelResult<RelationRef> {
+    let Some(earlier) = earlier else {
+        return Ok(merges);
+    };
+    let merges = PlanBuilder::relation_source(merges);
+    let file_id = || column_name!(FILE_ID_NAME);
+    let kept = PlanBuilder::relation_source(earlier).anti_join(
+        merges.clone(),
+        [file_id()],
+        [file_id()],
+    )?;
+    let plan = PlanBuilder::union_all([merges, kept])?.build()?;
+    ex.execute_and_retain("dv_merges", plan)
 }
 
 /// Returns `plan` when its schema is `expected`, the schema of the rows that `method` returns.
@@ -180,18 +219,4 @@ fn checked_plan(
         )));
     }
     Ok(plan)
-}
-
-/// Returns an error when `merges` has a row. A rebase can't apply a merge of a deletion vector.
-fn ensure_no_merges(merges: RelationRef, ex: &dyn ScopedPlanExecutor) -> KernelResult<()> {
-    let plan = PlanBuilder::relation_source(merges).build()?;
-    for batch in ex.execute_op(Operation::QueryPlan(plan))?.into_data()? {
-        if !batch?.is_empty() {
-            return Err(KernelError::unsupported(
-                "A rebase cannot merge a deletion vector. ConflictChecks::delete_delete returned \
-                 a merge",
-            ));
-        }
-    }
-    Ok(())
 }

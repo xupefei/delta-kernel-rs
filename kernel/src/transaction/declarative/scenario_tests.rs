@@ -28,12 +28,13 @@ use crate::committer::{
 };
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
-use crate::expressions::column_name;
+use crate::expressions::{Scalar, column_name};
 use crate::object_store::local::LocalFileSystem;
-use crate::plans::RelationRef;
+use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
 use crate::schema::schema_ref;
 use crate::snapshot::Snapshot;
 use crate::transaction::data_layout::DataLayout;
+use crate::transaction::rebase::DV_MERGES_SCHEMA;
 use crate::transaction::{
     CommitFailure, CommitOperation, CommitResult, ConflictedTransaction, Declarative, Transaction,
     TransactionState, UpdateTable, UpdateTableOperation,
@@ -790,5 +791,68 @@ fn rebase_keeps_the_non_file_changes() -> Result<()> {
     let rebased = Transaction::<UpdateTable, Declarative>::with_staging(state, staged);
     assert_eq!(rebased.staged_data_changes.row_deletes.len(), 1);
     assert_eq!(rebased.fingerprint(), before);
+    Ok(())
+}
+
+/// Retains a `dv_merges` relation in `executor`, with one `(file_id, fail_on_overlap)` row for each
+/// entry.
+fn retain_merges(executor: &dyn ScopedPlanExecutor, rows: &[(&str, bool)]) -> Result<RelationRef> {
+    let rows = rows
+        .iter()
+        .map(|(file_id, fail_on_overlap)| {
+            vec![Scalar::from(*file_id), Scalar::Boolean(*fail_on_overlap)]
+        })
+        .collect();
+    let plan = PlanBuilder::values(DV_MERGES_SCHEMA.clone(), rows)?.build()?;
+    Ok(executor.execute_and_retain("dv_merges", plan)?)
+}
+
+#[rstest]
+#[case::merge_allows_the_overlap(false)]
+#[case::merge_fails_on_the_overlap(true)]
+fn merge_sets_fail_on_overlap_for_an_overlap_of_a_staged_row(
+    #[case] fail_on_overlap: bool,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    // Row 2 is already deleted by the deletion vector of `f`.
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.ack_row_tracking_preservation();
+    txn.delete_rows_ref(stage_deleted_rows(&executor, "f", &[2, 5])?);
+    txn.staged_data_changes.dv_merges = Some(retain_merges(&executor, &[("f", fail_on_overlap)])?);
+
+    let result = txn.commit_declarative(&engine, &executor)?;
+    if fail_on_overlap {
+        let CommitResult::Failed(failure) = result else {
+            return Err(KernelError::generic("Expected a failed commit").into());
+        };
+        assert_eq!(
+            failure,
+            CommitFailure::Overlap {
+                file_id: "f".to_string()
+            }
+        );
+        assert_no_version_written(&url, 3)
+    } else {
+        result.unwrap_committed();
+        assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 5]);
+        Ok(())
+    }
+}
+
+#[test]
+fn merge_of_an_unstaged_file_adds_no_lookup_row() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    // `missing.parquet` has no live add. A lookup row for it would fail the commit with `FileGone`.
+    let mut txn = stage_row_deletes_of_f(&url, &engine, &executor)?;
+    txn.staged_data_changes.dv_merges =
+        Some(retain_merges(&executor, &[("missing.parquet", false)])?);
+
+    txn.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 5, 7]);
     Ok(())
 }

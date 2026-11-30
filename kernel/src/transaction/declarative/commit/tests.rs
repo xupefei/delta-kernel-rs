@@ -32,6 +32,7 @@ use crate::transaction::declarative::test_utils::{
     stage_add, stage_add_row, stage_deleted_rows, stage_new_dv, stage_new_dv_batches,
     stage_removes, stage_scan_rows,
 };
+use crate::transaction::rebase::DV_MERGES_SCHEMA;
 use crate::transaction::{
     CommitFailure, CommittedTransaction, DELETE_ROWS_SCHEMA, ExecutionMode, FILE_ID_SCHEMA, Reads,
     UpdateTableOperation,
@@ -554,6 +555,8 @@ enum RetryChange {
     RowDeletes,
     /// A staged deletion vector update.
     DvUpdate,
+    /// A staged deletion vector merge.
+    DvMerges,
     /// A read predicate.
     Predicate,
     /// A relation of read files.
@@ -621,6 +624,10 @@ fn apply_retry_change(
             RelationRef::new("new_dvs", FILE_ID_SCHEMA.clone()),
             RelationRef::new("files", scan_row_schema()),
         ),
+        RetryChange::DvMerges => {
+            txn.staged_data_changes.dv_merges =
+                Some(RelationRef::new("dv_merges", DV_MERGES_SCHEMA.clone()))
+        }
         RetryChange::OperationMetrics => {
             txn = txn.with_operation_metrics([("numFiles", Some("2"))])
         }
@@ -707,6 +714,7 @@ fn retry_with_changed_staging_fails_before_any_write(
         RetryChange::RemovedRelation,
         RetryChange::RowDeletes,
         RetryChange::DvUpdate,
+        RetryChange::DvMerges,
         RetryChange::Predicate,
         RetryChange::ReadFiles,
         RetryChange::WholeTable,
