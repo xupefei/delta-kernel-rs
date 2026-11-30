@@ -153,11 +153,7 @@ fn detect_in_table(
         PlanBuilder::values(STAGED_FILE_LOOKUP_SCHEMA.clone(), lookup_rows)?.build()?,
     )?;
     let conflicted = conflict_without_commit(txn, &engine, &executor, &lookup, read_version + 1)?;
-    Ok(detect_conflicts(
-        &conflicted,
-        conflicted.conflict.winners.commits(),
-        &executor,
-    )?)
+    Ok(detect_conflicts(&conflicted, &executor)?)
 }
 
 /// A staged-file lookup row that removes `path`.

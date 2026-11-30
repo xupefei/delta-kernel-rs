@@ -100,7 +100,8 @@ pub(crate) mod sealed {
     use crate::transaction::occ::WinnerFacts;
 
     pub trait Sealed {
-        /// The facts of the winners, in ascending version order.
+        /// The facts of the winners, in ascending version order. The base OCC checks read them
+        /// on the driver.
         fn winner_facts(&self) -> &[WinnerFacts];
     }
 
@@ -1107,14 +1108,14 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
             Some(self.txn_read_files(ex)?)
         };
         let may_match = self.winner_files_that_may_match()?;
-        let deleted = changes_in_read_files(&full, "dv_update", read_files.as_ref())?
+        let deleted = changes_in_read_files(&full, CHANGE_KIND_DV_UPDATE, read_files.as_ref())?
             .explode_bitmap(column_name!(NEWLY_DELETED), ROW_INDEX)?;
-        let removed = changes_in_read_files(&full, "remove", read_files.as_ref())?;
+        let removed = changes_in_read_files(&full, CHANGE_KIND_REMOVE, read_files.as_ref())?;
         let restored =
             dv_update_restores(&full)?.explode_bitmap(column_name!(RESTORED), ROW_INDEX)?;
         // The add of a `dv_update` pair has the change kind `dv_update`, so only its restored rows
         // are inserts.
-        let adds = changes_in_read_files(&full, "add", None)?;
+        let adds = changes_in_read_files(&full, CHANGE_KIND_ADD, None)?;
         PlanBuilder::union_all([
             project_row_changes(deleted, "delete", col!(ROW_INDEX))?,
             project_row_changes(removed, "delete", null_lit(DataType::LONG))?,
@@ -1230,7 +1231,7 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
 /// Returns the rows that each winner `dv_update` restores, with `dataChange` set, as one bitmap for
 /// each file. A restore needs no read file, so this keeps the `dv_update` rows of every file.
 fn dv_update_restores(full: &RelationRef) -> KernelResult<PlanBuilder> {
-    changes_in_read_files(full, "dv_update", None)?.project(
+    changes_in_read_files(full, CHANGE_KIND_DV_UPDATE, None)?.project(
         Expression::struct_from([
             col!(VERSION),
             col!(FILE_ID_NAME),
@@ -1494,8 +1495,8 @@ fn file_conflicts_at(
         )?;
 
     let row_delete_against_dv_update = Predicate::and(
-        Predicate::eq(col!(TXN_CHANGE), lit("row_delete")),
-        Predicate::eq(col!(WINNER_CHANGE), lit("dv_update")),
+        Predicate::eq(col!(TXN_CHANGE), lit(CHANGE_KIND_ROW_DELETE)),
+        Predicate::eq(col!(WINNER_CHANGE), lit(CHANGE_KIND_DV_UPDATE)),
     );
     let overlap = Expression::case_when(
         [(row_delete_against_dv_update.clone(), overlap_expr())],

@@ -455,11 +455,7 @@ fn dv_update_winner_reports_a_read_append_conflict_at_winner_one() -> Result<()>
     let (url, _dir) = base_table(&engine, &executor)?;
     let spec = scenario_spec(Scenario::DeletesInTwoFiles)?;
     let conflicted = conflict_for(&url, &engine, &executor, &spec)?;
-    let detected = conflict_summary(detect_conflicts(
-        &conflicted,
-        conflicted.conflict.winners.commits(),
-        &executor,
-    )?);
+    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
     let expected = (
         CONFLICT_VERSION,
         Some("DELETE".to_string()),
@@ -483,11 +479,7 @@ fn metadata_winner_reports_a_metadata_conflict() -> Result<()> {
         &[(CONFLICT_VERSION, vec![commit_info(None), metadata])],
     );
     let conflicted = conflict_without_commit(txn, &engine, &executor, &lookup, CONFLICT_VERSION)?;
-    let detected = conflict_summary(detect_conflicts(
-        &conflicted,
-        conflicted.conflict.winners.commits(),
-        &executor,
-    )?);
+    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
     let expected = (
         CONFLICT_VERSION,
         Some("WRITE".to_string()),
@@ -516,13 +508,6 @@ fn blind_append_winner_under_write_serializable_gives_no_conflict() -> Result<()
         )],
     );
     let conflicted = conflict_without_commit(txn, &engine, &executor, &lookup, conflict_version)?;
-    assert_eq!(
-        detect_conflicts(
-            &conflicted,
-            conflicted.conflict.winners.commits(),
-            &executor
-        )?,
-        None
-    );
+    assert_eq!(detect_conflicts(&conflicted, &executor)?, None);
     Ok(())
 }
