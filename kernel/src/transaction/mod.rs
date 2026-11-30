@@ -66,6 +66,8 @@ mod imperative;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod occ;
 mod operation;
+#[cfg(feature = "declarative-plans")]
+mod rebase;
 pub(crate) use operation::CommitOperation;
 pub use operation::UpdateTableOperation;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -106,6 +108,11 @@ pub(crate) use leaf_writer::{LeafNodeWriter, LeafNodeWriterResult};
 #[cfg_attr(not(feature = "internal-api"), allow(unused_imports))]
 #[internal_api]
 pub(crate) use manifest_commit_state::ManifestCommitState;
+#[cfg(feature = "declarative-plans")]
+pub use rebase::{
+    CONFLICT_VIOLATIONS_SCHEMA, ConflictChecks, DV_MERGES_SCHEMA, DeleteDelete,
+    MERGED_DOMAINS_SCHEMA, Rebase,
+};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use root_manifest_file::RootManifestFile;
 pub use write_state::{BoundWriteContextBuilder, RowTrackingMetadataColumns, WriteState};

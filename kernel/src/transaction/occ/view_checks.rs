@@ -24,6 +24,7 @@ use crate::transaction::conflict_view::{
     CHANGE_KIND_ADD, CHANGE_KIND_DV_UPDATE, ConflictView, removes_file_predicate,
 };
 use crate::transaction::declarative::FILE_ID_NAME;
+use crate::transaction::rebase::CONFLICT_VIOLATIONS_SCHEMA;
 use crate::{KernelError, KernelResult, Version, version_as_i64};
 
 pub(super) const CHECK: &str = "check";
@@ -32,12 +33,6 @@ const CHANGE_KIND: &str = "change_kind";
 static VIOLATION_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null (VERSION): LONG,
     not_null (CHECK): STRING,
-};
-
-/// The rows of a file-level check: one row for each winner file that conflicts with T.
-static FILE_ROW_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    not_null (VERSION): LONG,
-    not_null (FILE_ID_NAME): STRING,
 };
 
 /// A file-level check. The variant order is the order in which Kernel reports one version's checks.
@@ -181,11 +176,12 @@ fn winner_removes(
     PlanBuilder::relation_source(view.winner_file_changes(ex)?).filter(removes_file_predicate())
 }
 
-/// Projects the rows of a file-level check to the `{version, file_id}` rows of [`FILE_ROW_SCHEMA`].
+/// Projects the rows of a file-level check to the `{version, file_id}` rows of
+/// [`CONFLICT_VIOLATIONS_SCHEMA`].
 fn file_rows(rows: PlanBuilder) -> KernelResult<PlanBuilder> {
     rows.project(
         Expression::struct_from([col!(VERSION), col!(FILE_ID_NAME)]),
-        FILE_ROW_SCHEMA.clone(),
+        CONFLICT_VIOLATIONS_SCHEMA.clone(),
     )
 }
 
