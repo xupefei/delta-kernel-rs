@@ -10,6 +10,7 @@ use rstest::rstest;
 
 use super::*;
 use super::{CONFLICT_VERSION, Scenario, base_table, conflict_for, scenario_spec, stage_t};
+use crate::engine::DelegatingEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
 use crate::plans::{Operation, Plan, PlanExecutor, PlanResult, RelationRef, ScopedPlanExecutor};
 use crate::schema::{DataType, StructField, StructType, schema_ref};
@@ -25,7 +26,10 @@ use crate::transaction::rebase::{
 };
 use crate::transaction::{CommitResult, FILE_ID_SCHEMA};
 use crate::unit_test_utils::metadata_action;
-use crate::{KernelResult, SchemaRef};
+use crate::{
+    Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize, FilteredEngineData,
+    JsonHandler, KernelResult, KernelResultIterator, PredicateRef, SchemaRef,
+};
 
 /// A set of answers for the `ConflictChecks` methods. A file-level method without an answer uses
 /// [`FileLevelChecks`]. `merge_domains` without an answer merges no domain.
@@ -777,23 +781,6 @@ fn resolve_rebases_past_a_blind_append_under_write_serializable() -> Result<()> 
     Ok(())
 }
 
-/// A provided row-tracking mark makes `resolve` refuse T, although no winner moves the mark.
-#[test]
-fn resolve_refuses_a_provided_mark_on_a_clean_answer() -> Result<()> {
-    let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
-    let (url, _dir) = base_table(&engine, &executor)?;
-    write_isolation_level(&url, 3, Some("WriteSerializable"))?;
-    let txn = stage_t(&url, &engine, &executor, false)?.with_row_tracking_high_water_mark(25)?;
-    write_winners(&url, &[blind_append_winner(4, "h")]);
-    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
-
-    assert_unsupported(
-        conflicted.resolve(&FileLevelChecks, &executor),
-        "A rebase cannot keep a provided row-tracking high-water mark",
-    )
-}
-
 #[test]
 fn rebased_attempt_that_lands_is_committed_once_on_retry() -> Result<()> {
     let engine = SyncEngine::new();
@@ -871,6 +858,251 @@ fn resolve_in_another_scope_fails_with_the_executor_error() -> Result<()> {
         |error| matches!(error, Error::Kernel(KernelError::Generic(_))),
         "unknown relation id",
     )
+}
+
+/// A provided row-tracking mark fails the rebase when a winner moves the table's mark.
+#[test]
+fn resolve_rejects_a_provided_mark_that_a_winner_moved() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?.with_row_tracking_high_water_mark(25)?;
+    write_winners(
+        &url,
+        &[(
+            CONFLICT_VERSION,
+            vec![
+                json!({"commitInfo": {"operation": "SET TBLPROPERTIES"}}),
+                json!({"domainMetadata": {
+                    "domain": "delta.rowTracking",
+                    "configuration": "{\"rowIdHighWaterMark\":30}",
+                    "removed": false
+                }}),
+            ],
+        )],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    assert_unsupported(
+        conflicted.resolve(&FileLevelChecks, &executor),
+        "T provided the row-tracking high-water mark 25, but a winning commit moved the \
+         mark to 30",
+    )
+}
+
+/// A provided mark holds when a winner writes the read snapshot's mark again.
+#[test]
+fn resolve_keeps_a_provided_mark_when_a_winner_writes_the_same_mark() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let read_mark = Snapshot::builder_for(url.clone())
+        .build(&engine)?
+        .reader()
+        .get_row_tracking_high_water_mark(&engine)?
+        .ok_or_else(|| KernelError::generic("The base table has no row-tracking mark"))?;
+    let txn = stage_t(&url, &engine, &executor, false)?.with_row_tracking_high_water_mark(25)?;
+    write_winners(
+        &url,
+        &[(
+            CONFLICT_VERSION,
+            vec![
+                json!({"commitInfo": {"operation": "SET TBLPROPERTIES"}}),
+                json!({"domainMetadata": {
+                    "domain": "delta.rowTracking",
+                    "configuration": format!("{{\"rowIdHighWaterMark\":{read_mark}}}"),
+                    "removed": false
+                }}),
+            ],
+        )],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    let rebased = rebased_txn(conflicted.resolve(&FileLevelChecks, &executor))?;
+
+    assert_eq!(
+        rebased.state.provided_row_tracking_high_water_mark,
+        Some(25)
+    );
+    Ok(())
+}
+
+/// Winner 3 moves the mark. Winner 4 is a DV-mode DELETE with no domain, so it does not hide the
+/// move.
+#[test]
+fn resolve_rejects_a_provided_mark_that_an_earlier_winner_moved() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?.with_row_tracking_high_water_mark(25)?;
+    write_winners(
+        &url,
+        &[
+            (
+                CONFLICT_VERSION,
+                vec![
+                    json!({"commitInfo": {"operation": "SET TBLPROPERTIES"}}),
+                    json!({"domainMetadata": {
+                        "domain": "delta.rowTracking",
+                        "configuration": "{\"rowIdHighWaterMark\":30}",
+                        "removed": false
+                    }}),
+                ],
+            ),
+            (
+                CONFLICT_VERSION + 1,
+                dv_delete_winner("g", None, &[0], false)?,
+            ),
+        ],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    // No check fails, so `resolve` reaches the mark check after both winners.
+    assert_unsupported(
+        conflicted.resolve(&no_violations()?, &executor),
+        "T provided the row-tracking high-water mark 25, but a winning commit moved the \
+         mark to 30",
+    )
+}
+
+/// The read snapshot's mark is 19. A winner moves it to 21, which is below the provided mark 24.
+/// `resolve` still refuses T, because the mark moved above the read snapshot's mark.
+#[test]
+fn resolve_rejects_a_provided_mark_that_a_winner_moved_below_it() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?.with_row_tracking_high_water_mark(24)?;
+    write_winners(
+        &url,
+        &[(
+            CONFLICT_VERSION,
+            vec![
+                json!({"commitInfo": {"operation": "SET TBLPROPERTIES"}}),
+                json!({"domainMetadata": {
+                    "domain": "delta.rowTracking",
+                    "configuration": "{\"rowIdHighWaterMark\":21}",
+                    "removed": false
+                }}),
+            ],
+        )],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    assert_unsupported(
+        conflicted.resolve(&FileLevelChecks, &executor),
+        "T provided the row-tracking high-water mark 24, but a winning commit moved the \
+         mark to 21",
+    )
+}
+
+/// Fails the domain-metadata read of one commit file. Other reads pass through.
+struct FailDomainReadOfCommit {
+    inner: Arc<dyn JsonHandler>,
+    /// The file name of the commit, such as `00000000000000000003.json`.
+    file_name: String,
+}
+
+impl JsonHandler for FailDomainReadOfCommit {
+    fn parse_json(
+        &self,
+        json_strings: Box<dyn EngineData>,
+        output_schema: SchemaRef,
+    ) -> KernelResult<Box<dyn EngineData>> {
+        self.inner.parse_json(json_strings, output_schema)
+    }
+
+    fn read_json_files(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        let reads_commit = files
+            .iter()
+            .any(|file| file.location.path().ends_with(&self.file_name));
+        if reads_commit && physical_schema.field("domainMetadata").is_some() {
+            return Err(KernelError::IOError(std::io::Error::other(
+                "injected domain read failure",
+            )));
+        }
+        self.inner
+            .read_json_files(files, physical_schema, predicate)
+    }
+
+    fn write_json_file(
+        &self,
+        path: &Url,
+        data: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        overwrite: bool,
+    ) -> KernelResult<FileSize> {
+        self.inner.write_json_file(path, data, overwrite)
+    }
+}
+
+/// T provides a mark, and the commit reads the row-tracking domain of the winner. An IO error in
+/// that read returns `Retryable`, not `Conflicted`.
+#[test]
+fn io_error_reading_the_row_tracking_mark_is_retryable() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?.with_row_tracking_high_water_mark(25)?;
+    write_winners(
+        &url,
+        &[(
+            CONFLICT_VERSION,
+            vec![json!({"commitInfo": {"operation": "WRITE"}})],
+        )],
+    );
+    let failing = DelegatingEngine::new(Arc::new(SyncEngine::new())).with_json_handler(Arc::new(
+        FailDomainReadOfCommit {
+            inner: engine.json_handler(),
+            file_name: format!("{CONFLICT_VERSION:020}.json"),
+        },
+    ));
+
+    assert!(matches!(
+        txn.commit_declarative(&failing, &executor)?,
+        CommitResult::Retryable(_)
+    ));
+    Ok(())
+}
+
+/// A provided row-tracking mark is carried to the rebased transaction when no winner moves it.
+#[test]
+fn rebased_transaction_carries_the_provided_mark_when_no_winner_moves_it() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?.with_row_tracking_high_water_mark(25)?;
+    write_winners(
+        &url,
+        &[(
+            CONFLICT_VERSION,
+            vec![json!({"commitInfo": {"operation": "WRITE"}})],
+        )],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let rebased = rebased_txn(conflicted.resolve(&FileLevelChecks, &executor))?;
+    assert_eq!(
+        rebased.state.provided_row_tracking_high_water_mark,
+        Some(25)
+    );
+
+    let committed = rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    let domains = commit_actions(&url, committed.commit_version(), "domainMetadata")?;
+    let row_tracking = domains
+        .iter()
+        .find(|action| action["domain"] == "delta.rowTracking")
+        .ok_or_else(|| KernelError::generic("The commit has no delta.rowTracking domain"))?;
+    let configuration: serde_json::Value =
+        serde_json::from_str(row_tracking["configuration"].as_str().unwrap_or_default())
+            .map_err(|error| KernelError::generic(error.to_string()))?;
+    assert_eq!(configuration["rowIdHighWaterMark"], json!(25));
+    Ok(())
 }
 
 /// The rebased transaction keeps the read files of T. A later winner that removes one of them

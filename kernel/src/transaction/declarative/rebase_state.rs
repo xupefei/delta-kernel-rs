@@ -120,7 +120,8 @@ pub(crate) fn rebase_settings(
 /// Builds the state of a transaction on `latest`, with the settings and the non-file changes of
 /// `old`.
 ///
-/// The non-file changes of `old` carry over. The staging is handled as in [`rebase_settings`].
+/// The non-file changes of `old` carry over, and so does its provided row-tracking high-water mark.
+/// The staging is handled as in [`rebase_settings`].
 ///
 /// # Errors
 ///
@@ -134,11 +135,13 @@ pub(crate) fn rebase_with_staging(
     let set_transactions = mem::take(&mut old.set_transactions);
     let user_domain_metadata_additions = mem::take(&mut old.user_domain_metadata_additions);
     let user_domain_removals = mem::take(&mut old.user_domain_removals);
+    let provided_row_tracking_high_water_mark = old.provided_row_tracking_high_water_mark.take();
 
     let (mut state, staged) = rebase_settings(old, staged, latest)?;
     state.operation_metrics = operation_metrics;
     state.set_transactions = set_transactions;
     state.user_domain_metadata_additions = user_domain_metadata_additions;
     state.user_domain_removals = user_domain_removals;
+    state.provided_row_tracking_high_water_mark = provided_row_tracking_high_water_mark;
     Ok((state, staged))
 }

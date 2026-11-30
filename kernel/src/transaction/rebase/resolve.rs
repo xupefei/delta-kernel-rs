@@ -21,8 +21,9 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     /// when no check fails.
     ///
     /// Before step 1, `resolve` applies the guards of base conflict detection to T, for any
-    /// `checks`. It also refuses any plan of `merge_domains`, even an empty one. Then it runs
-    /// these steps in order, and stops at the first failed step:
+    /// `checks`. Next, it refuses T when T provided a row-tracking high-water mark and a winner
+    /// moved the mark. It also refuses any plan of `merge_domains`, even an empty one. Then it
+    /// runs these steps in order, and stops at the first failed step:
     /// 1. Kernel's winner rules: protocol, metadata, domains, `txn` app IDs and row-tracking
     ///    backfill. A winner that breaks a rule returns [`Rebase::Failed`]. Then Kernel rejects a
     ///    manifest commit.
@@ -36,9 +37,10 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     /// 4. This transaction on the latest snapshot. It keeps its settings, its `txnId`, its commit
     ///    timestamp, its staged changes and its non-file changes, such as domain metadata and
     ///    `txn` versions. When it staged read files, its read files are those of
-    ///    [`ConflictView::txn_read_files`]. The column-default, CHECK-constraint and
-    ///    generated-column acknowledgements are not kept. The connector acknowledges them again.
-    ///    A transaction that provided a row-tracking high-water mark is refused.
+    ///    [`ConflictView::txn_read_files`]. A provided row-tracking high-water mark is kept only
+    ///    when the latest snapshot's mark is not above the read snapshot's. The column-default,
+    ///    CHECK-constraint and generated-column acknowledgements are not kept. The connector
+    ///    acknowledges them again.
     ///
     /// Commit the result with [`Transaction::commit_declarative`] and the same executor scope. If
     /// another winner commits first, that commit returns `Conflicted` again.
@@ -58,7 +60,8 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     /// - `KernelError::Unsupported` when a winner removes the `delta.rowTracking` domain.
     /// - `KernelError::Generic` when a winner writes `delta.rowTracking` without a readable
     ///   high-water mark.
-    /// - `KernelError::Unsupported` when T provided a row-tracking high-water mark.
+    /// - `KernelError::Unsupported` when T provided a row-tracking high-water mark and the latest
+    ///   snapshot's mark is above the read snapshot's.
     /// - The error of building the latest snapshot, when the conflict kept one. `resolve` returns
     ///   it with the same kind.
     /// - `KernelError::Unsupported` when the latest snapshot has a writer version, a writer feature
@@ -84,6 +87,7 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
         ex: &dyn ScopedPlanExecutor,
     ) -> Result<Rebase> {
         ensure_checkable(&self)?;
+        self.ensure_provided_mark_holds()?;
         if checks.merge_domains(&self, ex)?.is_some() {
             return Err(KernelError::unsupported(
                 "A rebase cannot merge a domain that T and a winner both set",
@@ -127,17 +131,6 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
         ensure_contract(&self, ex, violations, merges.clone())?;
         // The contract runs first, so a breach is reported before a merge is refused.
         ensure_no_merges(merges, ex)?;
-        if self
-            .transaction
-            .state
-            .provided_row_tracking_high_water_mark
-            .is_some()
-        {
-            return Err(KernelError::unsupported(
-                "A rebase cannot keep a provided row-tracking high-water mark",
-            )
-            .into());
-        }
 
         let read_files = if self.txn().has_read_files() {
             Some(self.txn_read_files(ex)?)

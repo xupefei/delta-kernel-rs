@@ -17,7 +17,8 @@ use crate::committer::{WinningCommit, WinningCommits};
 use crate::expressions::ColumnName;
 use crate::metrics::CommitFailureReason;
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
-use crate::snapshot::SnapshotRef;
+use crate::row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
+use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::conflict_view::{TxnFacts, winner_commits_plan, winner_no_rows_copied};
 use crate::transaction::occ::{WinnerFacts, read_winner_facts, read_winner_txn_id};
 use crate::transaction::{
@@ -33,6 +34,11 @@ pub(crate) struct DeclarativeConflict {
     /// The table after the last winner, with its physical clustering columns. A rebase starts T on
     /// it. A failure that is not IO is kept here, so the conflict still reports the winners.
     pub(crate) latest: Result<(SnapshotRef, Option<Vec<ColumnName>>)>,
+    /// The provided row-tracking high-water mark and the latest mark, when T provided a mark and
+    /// the latest mark is above the mark of the read snapshot. `resolve` refuses such a T. An IO
+    /// error while reading the marks returns `Retryable` at commit. Any other failure is kept
+    /// here, as `latest` keeps one.
+    pub(crate) moved_provided_mark: Result<Option<(i64, i64)>>,
     /// The facts of each winner, in version order.
     pub(crate) winner_facts: Vec<WinnerFacts>,
     /// The facts of the winners, as a `Values` relation. Building it here makes a malformed winner
@@ -63,7 +69,8 @@ impl Transaction<UpdateTable, Declarative> {
     /// `Conflicted`, and it holds T and the winners.
     ///
     /// An IO error while listing the winners, reading their facts or building the table after them
-    /// returns `Retryable`. The retry must stage the same file changes and reads, and keep each value that a setter adds, such as
+    /// returns `Retryable`. So does an IO error while reading the row-tracking marks. The retry
+    /// must stage the same file changes and reads, and keep each value that a setter adds, such as
     /// domain metadata, or the commit fails. The next attempt conflicts at the same version and
     /// runs the discovery again. Any other error from the winners is returned, unless a winner
     /// holds T's `txnId`. A non-IO failure to build the table after the winners is kept in the
@@ -130,6 +137,20 @@ impl Transaction<UpdateTable, Declarative> {
             }
             latest => latest,
         };
+        // Only a provided mark is checked, so the marks are read only for one.
+        let provided_mark = self.state.provided_row_tracking_high_water_mark;
+        let moved_provided_mark = match (&latest, provided_mark) {
+            (Ok((latest_snapshot, _)), Some(provided)) => {
+                match moved_row_tracking_mark(engine, &read_snapshot, latest_snapshot) {
+                    Err(Error::Kernel(error)) if is_io_error(&error) => {
+                        return Ok(retryable_after_io(self, error));
+                    }
+                    moved => moved.map(|mark| mark.map(|mark| (provided, mark))),
+                }
+            }
+            _ => Ok(None),
+        };
+
         let winner_commits = winner_commits_plan(&winner_facts)?;
         let no_rows_copied = winner_no_rows_copied(&winner_facts)?;
         let txn_facts = TxnFacts::new(
@@ -143,6 +164,7 @@ impl Transaction<UpdateTable, Declarative> {
             DeclarativeConflict {
                 winners,
                 latest,
+                moved_provided_mark,
                 winner_facts,
                 winner_commits,
                 txn_facts,
@@ -194,7 +216,11 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     /// # Errors
     ///
     /// When the conflict kept an error of building the latest snapshot, `rebase` returns that
-    /// error. Otherwise it returns the errors of [`rebase_with_staging`].
+    /// error first. Then it returns a kept error of reading the row-tracking marks. Otherwise it
+    /// returns the errors of [`rebase_with_staging`].
+    ///
+    /// `rebase` doesn't refuse a moved provided mark. The caller runs
+    /// [`ensure_provided_mark_holds`](Self::ensure_provided_mark_holds) first.
     pub(in crate::transaction) fn rebase(
         self,
         read_files: Option<RelationRef>,
@@ -209,13 +235,35 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
             conflict,
             ..
         } = self;
-        let DeclarativeConflict { latest, .. } = conflict;
+        let DeclarativeConflict {
+            latest,
+            moved_provided_mark,
+            ..
+        } = conflict;
         let latest = latest?;
+        moved_provided_mark?;
         let (state, mut staged) = rebase_with_staging(state, staged_data_changes, latest)?;
         if let Some(files) = read_files {
             staged.reads.get_or_insert_with(Reads::default).files = Some(files);
         }
         Ok((state, staged))
+    }
+
+    /// Returns an error when T provided a row-tracking high-water mark and a winner moved the mark
+    /// above the read snapshot's mark. It reads only the marks that the commit recorded, and it
+    /// runs no plan.
+    ///
+    /// A rebased transaction keeps the provided mark. A winner that writes the read snapshot's mark
+    /// does not move it. [`rebase`](Self::rebase) returns a kept error of reading the marks.
+    pub(in crate::transaction) fn ensure_provided_mark_holds(&self) -> Result<()> {
+        let Ok(Some((provided, latest))) = self.conflict.moved_provided_mark else {
+            return Ok(());
+        };
+        Err(KernelError::unsupported(format!(
+            "T provided the row-tracking high-water mark {provided}, but a winning commit moved \
+             the mark to {latest}"
+        ))
+        .into())
     }
 }
 
@@ -260,4 +308,21 @@ fn find_landed_version_by_winner(
         }
     }
     Ok(None)
+}
+
+/// Returns the mark of `latest` when it is above the mark of `read_snapshot`, and `None` otherwise.
+/// A table without a `delta.rowTracking` mark has the initial mark.
+fn moved_row_tracking_mark(
+    engine: &dyn Engine,
+    read_snapshot: &Snapshot,
+    latest: &Snapshot,
+) -> Result<Option<i64>> {
+    let read = row_tracking_mark(engine, read_snapshot)?;
+    let latest = row_tracking_mark(engine, latest)?;
+    Ok((latest > read).then_some(latest))
+}
+
+fn row_tracking_mark(engine: &dyn Engine, snapshot: &Snapshot) -> Result<i64> {
+    let mark = snapshot.reader().get_row_tracking_high_water_mark(engine)?;
+    Ok(mark.unwrap_or(ROW_TRACKING_INITIAL_HIGH_WATER_MARK))
 }
