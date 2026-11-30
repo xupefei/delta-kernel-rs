@@ -203,6 +203,20 @@ pub(super) fn check_row_delete_files(
     check_file_rows(executor, lookup, checks)
 }
 
+/// Returns an error when the deletion vector of a merged file equals its current one, as
+/// [`check_dv_update_rows`] does. `merged` has the lookup rows of the merged files.
+pub(super) fn check_merged_deletion_vectors(
+    executor: &dyn ScopedPlanExecutor,
+    merged: &RelationRef,
+) -> KernelResult<()> {
+    let checks = FileRowChecks {
+        change: DV_UPDATE_CHANGE,
+        file_facts: None,
+        new_deletion_vector: true,
+    };
+    check_file_rows(executor, merged, checks)
+}
+
 /// The checks that [`check_file_rows`] runs on the lookup rows of one staged change.
 #[derive(Clone, Copy)]
 struct FileRowChecks {

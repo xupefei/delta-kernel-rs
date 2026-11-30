@@ -340,11 +340,12 @@ impl Transaction<UpdateTable, Declarative> {
     /// executor passed to [`commit_declarative`](Self::commit_declarative) until commit completes.
     /// Staging does not execute the relation or validate its rows.
     ///
-    /// If the current deletion vector of a file already deletes a row of `rows`, the commit returns
+    /// At commit, Kernel merges the rows of each file into a new deletion vector of the file. If
+    /// the file's deletion vector already deletes a row of `rows`, the commit returns
     /// [`CommitResult::Failed`] with
     /// [`CommitFailure::Overlap`](crate::transaction::CommitFailure::Overlap), and nothing is
-    /// written. A row delete that passes the checks returns `Unsupported`, because the commit does
-    /// not write the merged deletion vector.
+    /// written. The commit needs a plan executor with full capabilities, and a table that enables
+    /// deletion vectors.
     pub fn delete_rows_ref(&mut self, rows: RelationRef) {
         self.staged_data_changes.row_deletes.push(rows);
     }

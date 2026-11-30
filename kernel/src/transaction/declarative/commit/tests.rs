@@ -29,9 +29,9 @@ use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::declarative::test_utils::{
     ConflictCommitter, assert_no_version_written, commit_actions, create_test_table,
-    create_test_table_with, declarative_append, declarative_append_with, dv_descriptor,
-    imperative_append, inline_dv, lookup_row_values, retain_lookup_relation, stage_add,
-    stage_add_row, stage_new_dv, stage_new_dv_batches, stage_removes, stage_scan_rows,
+    create_test_table_with, declarative_append, declarative_append_with, deleted_rows,
+    dv_descriptor, imperative_append, inline_dv, lookup_row_values, retain_lookup_relation,
+    stage_add, stage_add_row, stage_new_dv, stage_new_dv_batches, stage_removes, stage_scan_rows,
 };
 use crate::transaction::{
     CommitFailure, CommittedTransaction, DELETE_ROWS_SCHEMA, ExecutionMode, FILE_ID_SCHEMA, Reads,
@@ -2274,7 +2274,17 @@ fn create_timestamp_partitioned_table(properties: &[(&str, &str)]) -> Result<(Ur
 /// A table with deletion vectors and one file `a.parquet` of `num_records` rows, committed at
 /// version 1.
 fn dv_table_with_a_file(num_records: Option<i64>) -> Result<(Url, TempDir)> {
-    let (url, dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+    dv_table_with_a_file_and(&[], num_records)
+}
+
+/// Like [`dv_table_with_a_file`], with the table properties `extra` added.
+fn dv_table_with_a_file_and(
+    extra: &[(&str, &str)],
+    num_records: Option<i64>,
+) -> Result<(Url, TempDir)> {
+    let mut properties = vec![("delta.enableDeletionVectors", "true")];
+    properties.extend_from_slice(extra);
+    let (url, dir) = create_test_table(&properties)?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
     let mut add = declarative_append(&url, &engine)?;
@@ -3173,6 +3183,23 @@ fn stage_deleted_rows(
     executor.execute_and_retain("deletes", plan)
 }
 
+/// Commits a deletion vector of `rows` for `a.parquet`, which the table of `dv_table_with_a_file`
+/// has.
+fn give_a_deletion_vector(url: &Url, rows: &[u64]) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let mut txn = declarative_append(url, &engine)?;
+    txn.ack_row_tracking_preservation();
+    txn.update_deletion_vectors_ref(
+        stage_new_dv(&executor, "a.parquet", &inline_dv(rows)?)?,
+        stage_scan_rows(&executor, &engine, &snapshot)?,
+    );
+    txn.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    Ok(())
+}
+
 /// The paths of the files under the root of the table at `url`, relative to the root, sorted.
 fn table_files(url: &Url) -> Result<Vec<String>> {
     let root = url
@@ -3207,6 +3234,107 @@ fn dv_table_with_two_files(extra: &[(&str, &str)], b_stats: &str) -> Result<(Url
     let b = add_action_json("b.parquet", b_stats)?;
     write_commit(&url, 1, &[a.as_str(), b.as_str()])?;
     Ok((url, dir))
+}
+
+#[rstest]
+fn staged_row_deletes_merge_into_the_deletion_vector_and_commit(
+    #[values(false, true)] row_tracking: bool,
+) -> Result<()> {
+    let extra: &[(&str, &str)] = if row_tracking {
+        &[("delta.enableRowTracking", "true")]
+    } else {
+        &[]
+    };
+    let (url, _dir) = dv_table_with_a_file_and(extra, Some(10))?;
+    give_a_deletion_vector(&url, &[2])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.ack_row_tracking_preservation();
+    txn.delete_rows_ref(stage_deleted_rows(&executor, "a.parquet", &[5, 7])?);
+
+    txn.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(deleted_rows(&url, &engine, "a.parquet")?, vec![2, 5, 7]);
+    Ok(())
+}
+
+#[test]
+fn overlapping_row_delete_fails_with_overlap_and_writes_nothing() -> Result<()> {
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let (url, _dir) = dv_table_with_a_file(Some(10))?;
+    give_a_deletion_vector(&url, &[2])?;
+    let files = table_files(&url)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.delete_rows_ref(stage_deleted_rows(&executor, "a.parquet", &[2, 5])?);
+
+    assert!(matches!(
+        txn.commit_declarative(&engine, &executor)?,
+        CommitResult::Failed(CommitFailure::Overlap { file_id }) if file_id == "a.parquet"
+    ));
+    assert_eq!(table_files(&url)?, files);
+    assert_no_version_written(&url, 3)?;
+    assert_eq!(
+        commit_failure_reasons(&reporter),
+        vec![CommitFailureReason::Overlap]
+    );
+    Ok(())
+}
+
+#[test]
+fn row_deletes_of_two_files_commit_two_deletion_vector_updates() -> Result<()> {
+    let (url, _dir) = dv_table_with_two_files(&[], r#"{"numRecords":10}"#)?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.delete_rows_ref(stage_deleted_rows(&executor, "a.parquet", &[1])?);
+    txn.delete_rows_ref(stage_deleted_rows(&executor, "b.parquet", &[2, 3])?);
+
+    let committed = txn
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(committed.commit_version(), 2);
+    assert_eq!(deleted_rows(&url, &engine, "a.parquet")?, vec![1]);
+    assert_eq!(deleted_rows(&url, &engine, "b.parquet")?, vec![2, 3]);
+    assert_eq!(commit_actions(&url, 2, "remove")?.len(), 2);
+    assert_eq!(commit_actions(&url, 2, "add")?.len(), 2);
+    let num_dv_updates = Vec::from_iter(
+        commit_success_file_totals(&reporter)
+            .iter()
+            .map(|(_, _, num_dv_updates, _, _)| *num_dv_updates),
+    );
+    assert_eq!(num_dv_updates, [2]);
+    Ok(())
+}
+
+#[test]
+fn merged_deletion_vector_sits_at_the_table_root_without_random_prefixes() -> Result<()> {
+    let (url, _dir) = dv_table_with_a_file(Some(10))?;
+    let before = table_files(&url)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.delete_rows_ref(stage_deleted_rows(&executor, "a.parquet", &[5])?);
+
+    txn.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let new_files = Vec::from_iter(
+        table_files(&url)?
+            .into_iter()
+            .filter(|file| !before.contains(file) && !file.starts_with("_delta_log")),
+    );
+    assert_eq!(new_files.len(), 1, "{new_files:?}");
+    assert!(new_files[0].ends_with(".bin"), "{new_files:?}");
+    assert!(!new_files[0].contains('/'), "{new_files:?}");
+    Ok(())
 }
 
 #[test]
@@ -3254,44 +3382,25 @@ fn row_delete_of_a_file_with_malformed_stats_fails_and_names_that_file() -> Resu
     Ok(())
 }
 
-/// Commits a deletion vector of `rows` for `a.parquet`, which the table of `dv_table_with_a_file`
-/// has.
-fn give_a_deletion_vector(url: &Url, rows: &[u64]) -> Result<()> {
+#[test]
+fn row_delete_commits_when_a_removed_file_in_its_batch_has_malformed_stats() -> Result<()> {
+    let (url, _dir) = dv_table_with_two_files(&[], r#"{"numRecords":"abc"}"#)?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
-    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
-    let mut txn = declarative_append(url, &engine)?;
-    txn.ack_row_tracking_preservation();
-    txn.update_deletion_vectors_ref(
-        stage_new_dv(&executor, "a.parquet", &inline_dv(rows)?)?,
-        stage_scan_rows(&executor, &engine, &snapshot)?,
-    );
+    // The lookup holds both files in one batch. The removed file needs no `numRecords`, so its
+    // malformed stats must not stop the merge of the other file.
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.delete_rows_ref(stage_deleted_rows(&executor, "a.parquet", &[3])?);
+    stage_removes(&mut txn, &executor, &["b.parquet"])?;
+
     txn.commit_declarative(&engine, &executor)?
         .unwrap_committed();
-    Ok(())
-}
 
-#[test]
-fn overlapping_row_delete_fails_with_overlap_and_writes_nothing() -> Result<()> {
-    let reporter = Arc::new(CapturingReporter::default());
-    let _guard = install_thread_local_metrics_reporter(reporter.clone());
-    let (url, _dir) = dv_table_with_a_file(Some(10))?;
-    give_a_deletion_vector(&url, &[2])?;
-    let files = table_files(&url)?;
-    let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
-    let mut txn = declarative_append(&url, &engine)?;
-    txn.delete_rows_ref(stage_deleted_rows(&executor, "a.parquet", &[2, 5])?);
-
-    assert!(matches!(
-        txn.commit_declarative(&engine, &executor)?,
-        CommitResult::Failed(CommitFailure::Overlap { file_id }) if file_id == "a.parquet"
-    ));
-    assert_eq!(table_files(&url)?, files);
-    assert_no_version_written(&url, 3)?;
-    assert_eq!(
-        commit_failure_reasons(&reporter),
-        vec![CommitFailureReason::Overlap]
-    );
+    assert_eq!(deleted_rows(&url, &engine, "a.parquet")?, vec![3]);
+    let removed: Vec<Value> = commit_actions(&url, 2, "remove")?
+        .into_iter()
+        .map(|action| action["path"].clone())
+        .collect();
+    assert!(removed.contains(&json!("b.parquet")), "{removed:?}");
     Ok(())
 }

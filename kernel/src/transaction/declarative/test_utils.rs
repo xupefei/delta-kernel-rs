@@ -703,12 +703,26 @@ pub(in crate::transaction) fn bitmap_scalar(positions: &[u64]) -> KernelResult<S
     Ok(Scalar::Binary(encode_bitmap_data(&bitmap)?))
 }
 
+/// The rows that the scan of the latest snapshot of the table at `url` deletes from `path`.
+pub(in crate::transaction) fn deleted_rows(
+    url: &Url,
+    engine: &SyncEngine,
+    path: &str,
+) -> Result<Vec<u64>> {
+    let snapshot = Snapshot::builder_for(url.clone()).build(engine)?;
+    let file = scan_files(&snapshot, engine)?
+        .into_iter()
+        .find(|file| file.path == path)
+        .ok_or_else(|| KernelError::generic(format!("The snapshot has no file {path}")))?;
+    Ok(file.dv_info.get_row_indexes(engine, url)?.unwrap_or_default())
+}
+
 /// Builds the conflict state of `txn` at `conflict_version`, with the conflict handling of
 /// `commit_declarative`. The winners must already be in the log, and `lookup` is T's file lookup.
 /// No commit tags are passed, so `TxnFacts::commit_tags` is empty.
 ///
-/// `commit_declarative` rejects staged row deletes before it writes. This helper skips the commit,
-/// so a test can reach a conflict that stages row deletes.
+/// This helper skips the commit, so a test can reach a conflict that stages row deletes without
+/// merging them.
 pub(in crate::transaction) fn conflict_without_commit(
     txn: Transaction<UpdateTable, Declarative>,
     engine: &dyn Engine,

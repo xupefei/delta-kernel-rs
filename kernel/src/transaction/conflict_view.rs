@@ -471,8 +471,8 @@ pub static WINNER_ROW_CHANGES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// The rows of [`ConflictView::txn_file_changes`]: one row for each file that T removes, deletes
 /// rows from, or changes with a deletion vector.
 ///
-/// `commit_declarative` rejects a staged `delete_rows_ref`, so no real commit yields a `row_delete`
-/// row.
+/// Each staged `delete_rows_ref` row of T gives a `row_delete` row, because the view reads the
+/// file lookup of the conflicted commit.
 ///
 /// - `file_id`: the file.
 /// - `change_kind`: `remove`, `row_delete` for rows that T deletes, or `dv_update`.
@@ -516,8 +516,7 @@ pub(crate) fn removes_file_predicate() -> Predicate {
 /// The rows of [`ConflictView::file_conflicts`]: one row for each winner and file that both T and
 /// that winner changed.
 ///
-/// `commit_declarative` rejects a staged `delete_rows_ref`, so no real commit yields a `row_delete`
-/// row. Only a `row_delete` row can set `overlap` or make `mergeable` true.
+/// Only a `row_delete` row of T can set `overlap` or make `mergeable` true.
 ///
 /// - `file_id`: the file.
 /// - `version`: the winner's version.
@@ -531,7 +530,8 @@ pub(crate) fn removes_file_predicate() -> Predicate {
 /// - `winner_no_rows_copied`: the winner's `noRowsCopied` tag. NULL means the winner may copy rows.
 /// - `mergeable`: whether Kernel can merge T's row deletes into the winner's deletion vector. It is
 ///   true only for `row_delete` against a `dv_update` that restores no row and copies no row. A
-///   NULL in any of these inputs gives false.
+///   NULL in any of these inputs gives false. `mergeable` doesn't cover overlap. A staged row that
+///   a winner deleted still fails with `Overlap` at commit. Check `overlap` too.
 pub static FILE_CONFLICTS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "file_id": STRING,
     not_null "version": LONG,

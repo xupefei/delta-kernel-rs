@@ -122,8 +122,8 @@ impl StagedDataChanges for Declarative {
     }
 
     fn has_dv_inputs(&self) -> bool {
-        // A row delete counts as a DV-update input. `commit_declarative` rejects row deletes before
-        // any write.
+        // A row delete counts as a DV-update input, because its commit merges it into a deletion
+        // vector.
         !self.dv_updates.is_empty() || !self.row_deletes.is_empty()
     }
 }

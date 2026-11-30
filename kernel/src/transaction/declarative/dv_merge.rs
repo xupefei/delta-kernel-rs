@@ -1,37 +1,42 @@
 //! Merges the staged row deletes of a declarative commit into deletion vectors.
 //!
 //! The merge reads the `delete_rows` rows of the staged file lookup. For each file, it unions the
-//! staged rows with the file's current deletion vector. It runs these plans in order:
+//! staged rows with the file's current deletion vector, and writes the result to a new deletion
+//! vector file. It runs these plans in order:
 //!
 //! 1. `dv_merge` loads each current deletion vector. It computes the merged bitmap, and the number
 //!    of staged rows that the current deletion vector already deletes.
 //! 2. A failure plan keeps the invalid rows and the overlapping rows. The driver reads them and
 //!    keeps the least `file_id` of each kind, so the error does not depend on the row order.
-//!
-//! The merge does not write the merged bitmaps.
+//! 3. `dv_merge_written` writes the merged bitmaps. It runs only when no row fails, so an overlap
+//!    writes no file. A file whose staged rows its current deletion vector already deletes keeps
+//!    that deletion vector: it gets no new file and no deletion vector update.
 
+use std::num::NonZero;
 use std::sync::Arc;
 
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 use url::Url;
 
-use super::lookup::PARSED_STATS_NAME;
-use super::{DELETE_ROWS_CHANGE, FILE_ID_NAME};
+use super::lookup::{PARSED_STATS_NAME, STAGED_FILE_LOOKUP_SCHEMA};
+use super::{DELETE_ROWS_CHANGE, DV_UPDATE_CHANGE, FILE_ID_NAME};
 use crate::expressions::{
     BinaryExpressionOp, Expression, Predicate, StructData, TryFromStructRows, UnaryExpressionOp,
-    col, column_name, lit,
+    col, column_name, lit, null_lit,
 };
 use crate::plans::{
     Plan, PlanBuilder, PlanExecutorCapabilities, PlanExecutorExt, RelationRef, ScopedPlanExecutor,
 };
-use crate::schema::{DataType, StructField, ToSchema, schema};
+use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, schema};
 use crate::{KernelError, KernelResult};
 
 /// The result of [`merge_row_deletes`].
 #[derive(Debug)]
 pub(super) enum DvMergeOutcome {
-    /// No staged row overlaps a current deletion vector, and every staged row is valid.
-    Merged,
+    /// One lookup row per merged file, with `change = 'dv_update'`. Its `new_deletion_vector`
+    /// holds the merged deletion vector. A file whose staged rows are all deleted already has no
+    /// row.
+    Merged(RelationRef),
     /// A staged row of `file_id` is already deleted by the file's current deletion vector.
     Overlap { file_id: String },
 }
@@ -41,7 +46,8 @@ pub(super) enum DvMergeOutcome {
 /// Returns an error when a staged row is invalid. A row is invalid when its `deleted` bitmap is
 /// NULL or empty, when its file has a NULL `numRecords`, or when a row index is at or above the
 /// file's `numRecords`. Returns [`DvMergeOutcome::Overlap`] when a staged row is already deleted
-/// and its `fail_on_overlap` holds. A NULL `fail_on_overlap` counts as true.
+/// and its `fail_on_overlap` holds, as [`STAGED_FILE_LOOKUP_SCHEMA`] says. A deletion vector file
+/// is written only when no row fails.
 ///
 /// Returns [`KernelError::Unsupported`] before any read when `executor` does not have full
 /// capabilities.
@@ -49,6 +55,7 @@ pub(super) fn merge_row_deletes(
     executor: &dyn ScopedPlanExecutor,
     lookup: &RelationRef,
     table_root: &Url,
+    random_prefix_length: Option<NonZero<usize>>,
 ) -> KernelResult<DvMergeOutcome> {
     if executor.capabilities() != PlanExecutorCapabilities::Full {
         return Err(KernelError::unsupported(
@@ -63,17 +70,24 @@ pub(super) fn merge_row_deletes(
     if let Some(file_id) = failing.overlap {
         return Ok(DvMergeOutcome::Overlap { file_id });
     }
-    Ok(DvMergeOutcome::Merged)
+    let written = write_plan(&merged, table_root, random_prefix_length)?;
+    Ok(DvMergeOutcome::Merged(
+        executor.execute_and_retain(WRITTEN_NAME, written)?,
+    ))
 }
 
 /// The name of the retained `dv_merge` relation.
 const MERGED_NAME: &str = "dv_merge";
+/// The name of the retained relation of the written merged rows.
+const WRITTEN_NAME: &str = "dv_merge_written";
 /// The column of the bitmap of each file's current deletion vector.
 const CURRENT_BITMAP: &str = "current_bitmap";
 /// The column of the bitmap of each file's current and staged deleted rows.
 const MERGED_BITMAP: &str = "merged_bitmap";
 /// The column of the number of staged rows that the current deletion vector already deletes.
 const OVERLAP_COUNT: &str = "overlap_count";
+/// The column of the descriptor of the deletion vector that the write creates.
+const MERGED_DELETION_VECTOR: &str = "merged_deletion_vector";
 
 /// The plan `dv_merge`: each `delete_rows` row, with its `numRecords`, its current deletion vector,
 /// the merged bitmap and the overlap count.
@@ -152,8 +166,8 @@ fn invalid_predicate() -> Predicate {
     ])
 }
 
-/// Whether a staged row overlaps the current deletion vector and its `fail_on_overlap` holds. A
-/// NULL `fail_on_overlap` counts as true.
+/// Whether a staged row overlaps the current deletion vector and its `fail_on_overlap` holds, as
+/// [`STAGED_FILE_LOOKUP_SCHEMA`] says.
 fn overlap_predicate() -> Predicate {
     Predicate::and(
         Predicate::eq(
@@ -162,6 +176,71 @@ fn overlap_predicate() -> Predicate {
         ),
         Predicate::gt(col!(OVERLAP_COUNT), lit(0i64)),
     )
+}
+
+/// The plan that writes the merged bitmap of each row to a new deletion vector file. A row whose
+/// staged rows are all deleted already is dropped. The rows project to
+/// [`STAGED_FILE_LOOKUP_SCHEMA`], with `change = 'dv_update'`.
+fn write_plan(
+    merged: &RelationRef,
+    table_root: &Url,
+    random_prefix_length: Option<NonZero<usize>>,
+) -> KernelResult<Plan> {
+    let bitmap_schema = non_null_bitmap_schema(merged.schema())?;
+    PlanBuilder::relation_source(merged.clone())
+        // The current deletion vector already deletes each staged row of such a file, so its
+        // merged bitmap equals the current one.
+        .filter(Predicate::lt(
+            col!(OVERLAP_COUNT),
+            cardinality(col!("deleted")),
+        ))?
+        // `WriteDeletionVectors` needs a NOT NULL bitmap. No row reaches this plan with a NULL
+        // bitmap, because `failing_rows_plan` rejects it first.
+        .project(
+            Expression::struct_from(
+                bitmap_schema
+                    .fields()
+                    .map(|field| Expression::column([field.name().as_str()])),
+            ),
+            bitmap_schema,
+        )?
+        .write_deletion_vectors(
+            table_root.clone(),
+            random_prefix_length,
+            column_name!(MERGED_BITMAP),
+            MERGED_DELETION_VECTOR,
+        )?
+        .project(merged_lookup_row(), STAGED_FILE_LOOKUP_SCHEMA.clone())?
+        .build()
+}
+
+/// The schema of `schema` with [`MERGED_BITMAP`] declared NOT NULL.
+fn non_null_bitmap_schema(schema: &StructType) -> KernelResult<SchemaRef> {
+    let fields = schema.fields().map(|field| {
+        if field.name().as_str() == MERGED_BITMAP {
+            StructField::not_null(MERGED_BITMAP, DataType::BINARY)
+        } else {
+            field.clone()
+        }
+    });
+    Ok(Arc::new(StructType::try_new(fields)?))
+}
+
+/// The projection of a merged row to [`STAGED_FILE_LOOKUP_SCHEMA`]. The row keeps the file's scan
+/// columns, `file_id`, `num_records` and `live_adds`. It sets `change` and `new_deletion_vector`.
+/// `deleted`, `fail_on_overlap`, `read_deletion_vector` and `read_size` are null.
+fn merged_lookup_row() -> Expression {
+    Expression::struct_from(STAGED_FILE_LOOKUP_SCHEMA.fields().map(|field| {
+        let name = field.name().as_str();
+        match name {
+            "change" => lit(DV_UPDATE_CHANGE),
+            "new_deletion_vector" => col!(MERGED_DELETION_VECTOR),
+            "deleted" | "fail_on_overlap" | "read_deletion_vector" | "read_size" => {
+                null_lit(field.data_type().clone())
+            }
+            _ => Expression::column([name]),
+        }
+    }))
 }
 
 /// The `BitmapCardinality` of `bitmap`.
@@ -238,7 +317,7 @@ mod tests {
     use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
     use crate::expressions::Scalar;
     use crate::plans::{Operation, PlanExecutor, PlanResult};
-    use crate::transaction::declarative::lookup::STAGED_FILE_LOOKUP_SCHEMA;
+    use crate::schema::ToSchema;
     use crate::transaction::declarative::test_utils::{bitmap_scalar, dv_scalar, inline_dv};
     use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -265,6 +344,13 @@ mod tests {
                 fail_on_overlap: Some(true),
             }
         }
+    }
+
+    /// The fields that the merge tests read from each merged row.
+    #[derive(Debug, PartialEq, ToSchema, TryFromStructData)]
+    struct Position {
+        file_id: String,
+        position: i64,
     }
 
     /// Returns one row of [`STAGED_FILE_LOOKUP_SCHEMA`]. The scan columns that the merge does not
@@ -342,6 +428,40 @@ mod tests {
         names
     }
 
+    /// The `(file_id, position)` of each deleted row of the merged rows, sorted.
+    fn merged_positions(
+        executor: &dyn ScopedPlanExecutor,
+        merged: &RelationRef,
+        table_root: &Url,
+    ) -> KernelResult<Vec<Position>> {
+        let plan = PlanBuilder::relation_source(merged.clone())
+            .load_deletion_vectors(
+                table_root.clone(),
+                column_name!("new_deletion_vector"),
+                "bitmap",
+            )?
+            .explode_bitmap(column_name!("bitmap"), "position")?
+            .project(
+                Expression::struct_from([col!(FILE_ID_NAME), col!("position")]),
+                Position::schema_ref().clone(),
+            )?
+            .build()?;
+        let mut positions = executor.execute_plan_into::<Vec<Position>>(plan)?;
+        positions.sort_by(|a, b| (&a.file_id, a.position).cmp(&(&b.file_id, b.position)));
+        Ok(positions)
+    }
+
+    /// The expected `(file_id, position)` rows of `file_id` for `positions`.
+    fn expected(file_id: &str, positions: &[i64]) -> Vec<Position> {
+        positions
+            .iter()
+            .map(|&position| Position {
+                file_id: file_id.to_string(),
+                position,
+            })
+            .collect()
+    }
+
     /// Retains a lookup of `rows` in `executor`, and merges it.
     fn merge(
         executor: &dyn ScopedPlanExecutor,
@@ -349,13 +469,17 @@ mod tests {
         rows: &[StagedRows],
     ) -> KernelResult<DvMergeOutcome> {
         let lookup = retain_lookup(executor, rows)?;
-        merge_row_deletes(executor, &lookup, root)
+        merge_row_deletes(executor, &lookup, root, None)
     }
 
     #[rstest]
-    #[case::fail_on_overlap(Some(true))]
-    #[case::fail_on_overlap_null(None)]
-    fn overlap_fails_the_merge(#[case] fail_on_overlap: Option<bool>) -> Result<()> {
+    #[case::fail_on_overlap(Some(true), true)]
+    #[case::fail_on_overlap_null(None, true)]
+    #[case::no_fail_on_overlap(Some(false), false)]
+    fn overlap_depends_on_fail_on_overlap(
+        #[case] fail_on_overlap: Option<bool>,
+        #[case] fails: bool,
+    ) -> Result<()> {
         let (dir, root) = table_root()?;
         let executor = SyncPlanExecutor::default().get_scoped();
         let before = file_names(dir.path());
@@ -365,11 +489,38 @@ mod tests {
 
         let outcome = merge(&executor, &root, &[row])?;
 
-        assert!(
-            matches!(&outcome, DvMergeOutcome::Overlap { file_id } if file_id == "f"),
-            "Expected an overlap of f, got {outcome:?}"
+        if fails {
+            assert!(
+                matches!(&outcome, DvMergeOutcome::Overlap { file_id } if file_id == "f"),
+                "Expected an overlap of f, got {outcome:?}"
+            );
+            assert_eq!(file_names(dir.path()), before);
+        } else {
+            let DvMergeOutcome::Merged(merged) = outcome else {
+                panic!("Expected a merge, got an overlap");
+            };
+            assert_eq!(
+                merged_positions(&executor, &merged, &root)?,
+                expected("f", &[2, 5, 7, 8])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_without_a_current_deletion_vector_merges_the_staged_rows() -> Result<()> {
+        let (_dir, root) = table_root()?;
+        let executor = SyncPlanExecutor::default().get_scoped();
+
+        let outcome = merge(&executor, &root, &[StagedRows::new("f", &[5, 7])])?;
+
+        let DvMergeOutcome::Merged(merged) = outcome else {
+            panic!("Expected a merge, got an overlap");
+        };
+        assert_eq!(
+            merged_positions(&executor, &merged, &root)?,
+            expected("f", &[5, 7])
         );
-        assert_eq!(file_names(dir.path()), before);
         Ok(())
     }
 
@@ -390,6 +541,66 @@ mod tests {
             "Expected an overlap of a, got {outcome:?}"
         );
         assert_eq!(file_names(dir.path()), before);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::one_batch(false)]
+    #[case::two_batches(true)]
+    fn two_files_merge_into_their_own_deletion_vectors(#[case] two_batches: bool) -> Result<()> {
+        let (_dir, root) = table_root()?;
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let mut f = StagedRows::new("f", &[5, 7]);
+        f.current = Some(vec![2]);
+        let g = StagedRows::new("g", &[1]);
+        let lookup = if two_batches {
+            retain_lookup_batches(&executor, &[&[f], &[g]])?
+        } else {
+            retain_lookup(&executor, &[f, g])?
+        };
+
+        let outcome = merge_row_deletes(&executor, &lookup, &root, None)?;
+
+        let DvMergeOutcome::Merged(merged) = outcome else {
+            panic!("Expected a merge, got an overlap");
+        };
+        let mut positions = expected("f", &[2, 5, 7]);
+        positions.extend(expected("g", &[1]));
+        assert_eq!(merged_positions(&executor, &merged, &root)?, positions);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::only_a_full_overlap(false)]
+    #[case::with_a_file_that_merges(true)]
+    fn full_overlap_without_fail_on_overlap_gives_no_deletion_vector_update(
+        #[case] with_a_file_that_merges: bool,
+    ) -> Result<()> {
+        let (dir, root) = table_root()?;
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let before = file_names(dir.path());
+        let mut f = StagedRows::new("f", &[5]);
+        f.current = Some(vec![2, 5]);
+        f.fail_on_overlap = Some(false);
+        let mut rows = vec![f];
+        if with_a_file_that_merges {
+            rows.push(StagedRows::new("g", &[1]));
+        }
+
+        let outcome = merge(&executor, &root, &rows)?;
+
+        let DvMergeOutcome::Merged(merged) = outcome else {
+            panic!("Expected a merge, got an overlap");
+        };
+        if with_a_file_that_merges {
+            assert_eq!(
+                merged_positions(&executor, &merged, &root)?,
+                expected("g", &[1])
+            );
+        } else {
+            assert!(merged_positions(&executor, &merged, &root)?.is_empty());
+            assert_eq!(file_names(dir.path()), before);
+        }
         Ok(())
     }
 

@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+#[cfg(feature = "declarative-plans")]
+use std::num::NonZero;
 use std::sync::Arc;
 
 use url::Url;
@@ -11,6 +13,8 @@ use crate::partition::hive::build_partition_path;
 use crate::path_encoding::uri_encode_path;
 use crate::schema::SchemaRef;
 use crate::table_features::ColumnMappingMode;
+#[cfg(feature = "declarative-plans")]
+use crate::table_properties::TableProperties;
 use crate::utils::random_alphanumeric_prefix;
 use crate::{KernelError, KernelResult};
 
@@ -296,6 +300,18 @@ impl BoundWriteContext {
             extension,
         )
     }
+}
+
+/// Returns the random prefix length of new deletion vector files: `delta.randomPrefixLength` when
+/// `delta.randomizeFilePrefixes` is true, and none otherwise. Column mapping adds no prefix,
+/// because a deletion vector file never sits in a partition directory.
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn deletion_vector_random_prefix_length(
+    properties: &TableProperties,
+) -> Option<NonZero<usize>> {
+    properties
+        .should_randomize_file_prefixes()
+        .then(|| properties.random_prefix_length())
 }
 
 #[cfg(test)]
@@ -637,5 +653,25 @@ mod tests {
             Ok(exp) => assert_eq!(wc.resolve_file_path(&file).unwrap(), exp),
             Err(()) => assert!(wc.resolve_file_path(&file).is_err()),
         }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    fn deletion_vector_prefix_depends_only_on_randomize_file_prefixes(
+        #[values(None, Some("false"), Some("true"))] randomize: Option<&str>,
+        #[values(None, Some("3"))] prefix_length: Option<&str>,
+        #[values("none", "name")] column_mapping: &str,
+    ) {
+        let mut properties = vec![("delta.columnMapping.mode", column_mapping)];
+        properties.extend(randomize.map(|value| ("delta.randomizeFilePrefixes", value)));
+        properties.extend(prefix_length.map(|value| ("delta.randomPrefixLength", value)));
+        let properties = TableProperties::from(properties);
+
+        let expected = match (randomize, prefix_length) {
+            (Some("true"), Some(length)) => NonZero::new(length.parse::<usize>().unwrap()),
+            (Some("true"), None) => NonZero::new(2),
+            _ => None,
+        };
+        assert_eq!(deletion_vector_random_prefix_length(&properties), expected);
     }
 }
