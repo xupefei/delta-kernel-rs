@@ -1692,6 +1692,7 @@ mod tests {
 
     use super::test_utils::{execute_batches, longs};
 
+    mod connector_loop;
     mod scenarios;
 
     /// The winning commits of the first test table. Version 1 has `commitInfo`, domain and `txn`

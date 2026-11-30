@@ -35,7 +35,7 @@ const CONFLICT_VERSION: Version = 3;
 
 /// The scenarios of the conflict view.
 #[derive(Debug, Clone, Copy)]
-enum Scenario {
+pub(super) enum Scenario {
     /// Winner 1 deletes rows 3 and 8 of `f`. Winner 2 deletes a row of `g`.
     DeletesInTwoFiles,
     /// Two winners delete rows of `f`, one after the other.
@@ -51,17 +51,17 @@ enum Scenario {
 }
 
 /// The winners of a scenario, and the rows that its views must return.
-struct Spec {
-    winners: Vec<(Version, Vec<Value>)>,
+pub(super) struct Spec {
+    pub(super) winners: Vec<(Version, Vec<Value>)>,
     /// Whether T also removes `g`.
-    t_removes_g: bool,
+    pub(super) t_removes_g: bool,
     row_changes: Vec<RowChange>,
     file_conflicts: Vec<FileConflictRow>,
 }
 
 /// A winner that is a DV-mode DELETE of `path`, from the deletion vector `before` to `after`.
 /// `before` is `None` when the file has no deletion vector.
-fn dv_delete_winner(
+pub(super) fn dv_delete_winner(
     path: &str,
     before: Option<&[u64]>,
     after: &[u64],
@@ -87,7 +87,7 @@ fn winner_f_to_2_3_8() -> Result<(Version, Vec<Value>)> {
 }
 
 /// The winners, T's changes and the expected rows of each scenario.
-fn scenario_spec(scenario: Scenario) -> Result<Spec> {
+pub(super) fn scenario_spec(scenario: Scenario) -> Result<Spec> {
     Ok(match scenario {
         Scenario::DeletesInTwoFiles => Spec {
             winners: vec![
@@ -211,7 +211,10 @@ fn expected_txn_file_changes(removes_g: bool) -> Vec<TxnFileChangeRow> {
 
 /// Creates the base table at version 2. Version 1 adds `f` and `g`, and version 2 gives `f` the
 /// deletion vector {2}.
-fn base_table(engine: &SyncEngine, executor: &ScopedSyncPlanExecutor) -> Result<(Url, TempDir)> {
+pub(super) fn base_table(
+    engine: &SyncEngine,
+    executor: &ScopedSyncPlanExecutor,
+) -> Result<(Url, TempDir)> {
     let (url, dir) = create_test_table(&[
         ("delta.enableDeletionVectors", "true"),
         ("delta.enableRowTracking", "true"),
@@ -233,9 +236,17 @@ fn base_table(engine: &SyncEngine, executor: &ScopedSyncPlanExecutor) -> Result<
     Ok((url, dir))
 }
 
+/// T's read predicate: `id IN (5, 7)`.
+fn t_read_predicate() -> Predicate {
+    Predicate::or(
+        Predicate::eq(col!("id"), lit(5i64)),
+        Predicate::eq(col!("id"), lit(7i64)),
+    )
+}
+
 /// Stages T on the table at `url`. T deletes rows 5 and 7 of `f`, and reads `id IN (5, 7)` from
 /// `f`. It also removes `g` when `removes_g`.
-fn stage_t(
+pub(super) fn stage_t(
     url: &Url,
     engine: &SyncEngine,
     executor: &ScopedSyncPlanExecutor,
@@ -243,24 +254,31 @@ fn stage_t(
 ) -> Result<Transaction<UpdateTable, Declarative>> {
     let mut txn = declarative_append(url, engine)?;
     txn.ack_row_tracking_preservation();
+    stage_t_changes(&mut txn, executor, removes_g)?;
+    Ok(txn)
+}
+
+/// Stages T's changes on `txn`, as [`stage_t`] does. The rebased transaction of a connector loop
+/// needs them again, because `get_rebaseable` stages nothing.
+pub(super) fn stage_t_changes(
+    txn: &mut Transaction<UpdateTable, Declarative>,
+    executor: &ScopedSyncPlanExecutor,
+    removes_g: bool,
+) -> Result<()> {
     txn.delete_rows_ref(stage_deleted_rows(executor, "f", &[5, 7])?);
 
     let read_files =
         PlanBuilder::values(FILE_ID_SCHEMA.clone(), vec![vec!["f".into()]])?.build()?;
-    let id_in_5_or_7 = Predicate::or(
-        Predicate::eq(col!("id"), lit(5i64)),
-        Predicate::eq(col!("id"), lit(7i64)),
-    );
     txn.reads(Reads {
-        predicate: Some(id_in_5_or_7.into()),
+        predicate: Some(t_read_predicate().into()),
         files: Some(executor.execute_and_retain("read_files", read_files)?),
         whole_table: false,
         partition_value_options: MapToStructOptions::default(),
     });
     if removes_g {
-        stage_removes(&mut txn, executor, &["g"])?;
+        stage_removes(txn, executor, &["g"])?;
     }
-    Ok(txn)
+    Ok(())
 }
 
 /// Builds T's conflict state for `spec` on the table at `url`.
@@ -327,7 +345,7 @@ fn conflict_view_matches_the_scenario(#[case] scenario: Scenario) -> Result<()> 
 }
 
 /// Writes `file` as a parquet file with one nullable `id` column, which holds the values 0 to 9.
-fn write_ids(file: &Path) -> KernelResult<()> {
+pub(super) fn write_ids(file: &Path) -> KernelResult<()> {
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "id",
         ArrowDataType::Int64,
