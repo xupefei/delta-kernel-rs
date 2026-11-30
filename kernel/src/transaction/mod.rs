@@ -91,6 +91,7 @@ pub use bound_write_context::BoundWriteContext;
 pub use conflict_view::{
     ConflictView, DomainChange, FILE_CONFLICTS_SCHEMA, TXN_FILE_CHANGES_SCHEMA,
     TXN_READ_FILES_SCHEMA, TxnFacts, WINNER_COMMITS_SCHEMA, WINNER_FILE_CHANGES_SCHEMA,
+    WINNER_ROW_CHANGES_SCHEMA,
 };
 #[cfg(feature = "declarative-plans")]
 pub use declarative::{DELETE_ROWS_SCHEMA, FILE_ID_SCHEMA, Reads};

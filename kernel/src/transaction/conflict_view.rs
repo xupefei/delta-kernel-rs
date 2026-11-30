@@ -55,6 +55,13 @@ pub trait ConflictView: sealed::Sealed {
     /// are valid only in the scope of that first call.
     fn winner_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef>;
 
+    /// One row for each row that a winner deletes or inserts in a way that conflicts with T's
+    /// reads, with the schema of [`WINNER_ROW_CHANGES_SCHEMA`]. The schema lists the rules.
+    ///
+    /// The relation is empty when T ran no scan, because no winner can change a row that T read.
+    /// Each call retains a new relation in `ex`.
+    fn winner_row_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef>;
+
     /// One row for each file that T removes, deletes rows from, or changes with a deletion
     /// vector, with the schema of [`TXN_FILE_CHANGES_SCHEMA`].
     ///
@@ -106,6 +113,11 @@ impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
                 .build()?;
             ex.execute_and_retain("winner_file_changes", plan)
         })
+    }
+
+    fn winner_row_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
+        let plan = self.winner_row_changes_plan(ex)?;
+        ex.execute_and_retain("winner_row_changes", plan.build()?)
     }
 
     fn txn_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
@@ -403,6 +415,31 @@ pub static WINNER_FILE_CHANGES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "newly_deleted": BINARY,
     nullable "restores_rows": BOOLEAN,
     nullable "no_rows_copied": BOOLEAN,
+};
+
+/// The rows of [`ConflictView::winner_row_changes`]: one row for each row that a winner deletes or
+/// inserts in a way that conflicts with T's reads.
+///
+/// Only winner actions with `dataChange` set count. A winner `dv_update` counts when either of its
+/// two actions sets `dataChange`.
+///
+/// - A row that a winner deletes counts when T read its file. A file that a winner removes counts
+///   the same way. After a whole-table read, every file counts.
+/// - A winner add counts as an insert, whatever T's read predicate. A row that a winner
+///   `dv_update` restores also counts as an insert.
+/// - Inserts do not depend on T's read files.
+///
+/// - `version`: the winner's version.
+/// - `file_id`: the file.
+/// - `change`: `delete` or `insert`.
+/// - `row_index`: the 0-based position of the row in the file. NULL means every row of the file.
+///   A `remove` and an `add` give NULL, because the view reads no data file. A row-level check
+///   reads the rows of the file, and matches them with these indexes.
+pub static WINNER_ROW_CHANGES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null "version": LONG,
+    not_null "file_id": STRING,
+    not_null "change": STRING,
+    nullable "row_index": LONG,
 };
 
 /// The rows of [`ConflictView::txn_file_changes`]: one row for each file that T removes, deletes
@@ -982,6 +1019,100 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
             winner_file_changes_full_schema(logical)?,
         )
     }
+}
+
+/// The rows that a winner `dv_update` restores, as one bitmap for each file.
+static RESTORED_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null (VERSION): LONG,
+    not_null (FILE_ID_NAME): STRING,
+    nullable (RESTORED): BINARY,
+};
+
+const ROW_INDEX: &str = "row_index";
+const NEWLY_DELETED: &str = "newly_deleted";
+const RESTORED: &str = "restored";
+
+impl ConflictedTransaction<UpdateTable, Declarative> {
+    /// Builds the rows of [`ConflictView::winner_row_changes`]. T's read files bound the deletes
+    /// and the removes. Every winner add and every restored row is an insert. A whole-table read
+    /// bounds the deletes and the removes by no file.
+    fn winner_row_changes_plan(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<PlanBuilder> {
+        let txn_facts = &self.conflict.txn_facts;
+        // T ran no scan, so no winner can change a row that T read.
+        if !txn_facts.reads_whole_table()
+            && !txn_facts.has_read_files()
+            && txn_facts.read_predicate().is_none()
+        {
+            return empty_relation(WINNER_ROW_CHANGES_SCHEMA.clone());
+        }
+        let full = self.full_winner_file_changes(ex)?;
+        // An empty read-file relation, from a T that staged no file list, gives no deletes.
+        let read_files = if txn_facts.reads_whole_table() {
+            None
+        } else {
+            Some(self.txn_read_files(ex)?)
+        };
+        let deleted = changes_in_read_files(&full, "dv_update", read_files.as_ref())?
+            .explode_bitmap(column_name!(NEWLY_DELETED), ROW_INDEX)?;
+        let removed = changes_in_read_files(&full, "remove", read_files.as_ref())?;
+        let restored =
+            dv_update_restores(&full)?.explode_bitmap(column_name!(RESTORED), ROW_INDEX)?;
+        // The add of a `dv_update` pair has the change kind `dv_update`, so only its restored rows
+        // are inserts.
+        let adds = changes_in_read_files(&full, "add", None)?;
+        PlanBuilder::union_all([
+            project_row_changes(deleted, "delete", col!(ROW_INDEX))?,
+            project_row_changes(removed, "delete", null_lit(DataType::LONG))?,
+            project_row_changes(adds, "insert", null_lit(DataType::LONG))?,
+            project_row_changes(restored, "insert", col!(ROW_INDEX))?,
+        ])
+    }
+}
+
+/// Returns the rows that each winner `dv_update` restores, with `dataChange` set, as one bitmap for
+/// each file. A restore needs no read file, so this keeps the `dv_update` rows of every file.
+fn dv_update_restores(full: &RelationRef) -> KernelResult<PlanBuilder> {
+    changes_in_read_files(full, "dv_update", None)?.project(
+        Expression::struct_from([
+            col!(VERSION),
+            col!(FILE_ID_NAME),
+            Expression::bitmap_and_not([col!(OLD_BITMAP), col!(NEW_BITMAP)]),
+        ]),
+        RESTORED_SCHEMA.clone(),
+    )
+}
+
+/// Returns the rows of `full` with `change_kind` equal to `kind` and `dataChange` set, in the files
+/// of `read_files`. `None` keeps the rows of every file.
+fn changes_in_read_files(
+    full: &RelationRef,
+    kind: &str,
+    read_files: Option<&RelationRef>,
+) -> KernelResult<PlanBuilder> {
+    let changes = PlanBuilder::relation_source(full.clone()).filter(Predicate::and(
+        Predicate::eq(col!("change_kind"), lit(kind)),
+        Predicate::eq(col!("data_change"), lit(true)),
+    ))?;
+    let Some(read_files) = read_files else {
+        return Ok(changes);
+    };
+    changes.semi_join(
+        PlanBuilder::relation_source(read_files.clone()),
+        [column_name!(FILE_ID_NAME)],
+        [column_name!(FILE_ID_NAME)],
+    )
+}
+
+/// Projects `plan` to [`WINNER_ROW_CHANGES_SCHEMA`], with the change kind and the row index.
+fn project_row_changes(
+    plan: PlanBuilder,
+    change: &'static str,
+    row_index: Expression,
+) -> KernelResult<PlanBuilder> {
+    plan.project(
+        Expression::struct_from([col!(VERSION), col!(FILE_ID_NAME), lit(change), row_index]),
+        WINNER_ROW_CHANGES_SCHEMA.clone(),
+    )
 }
 
 /// Returns the schema of the full winner file changes: the schema of
@@ -3128,6 +3259,397 @@ mod tests {
             )?],
             &[],
         )?;
+
+        assert!(rows.is_empty());
+        Ok(())
+    }
+
+    /// One row of [`ConflictView::winner_row_changes`].
+    #[derive(Debug, PartialEq)]
+    struct RowChange {
+        version: i64,
+        file_id: String,
+        change: String,
+        row_index: Option<i64>,
+    }
+
+    fn row_change(version: i64, file_id: &str, change: &str, row_index: Option<i64>) -> RowChange {
+        RowChange {
+            version,
+            file_id: file_id.to_string(),
+            change: change.to_string(),
+            row_index,
+        }
+    }
+
+    /// Reads the rows of `plan`, sorted by version, `file_id`, change and row index.
+    fn row_change_rows(executor: &dyn ScopedPlanExecutor, plan: Plan) -> Result<Vec<RowChange>> {
+        let mut rows = Vec::new();
+        for batch in execute_batches(executor, plan)? {
+            let versions = longs(&batch, "version");
+            let file_ids = strings(&batch, "file_id");
+            let changes = strings(&batch, "change");
+            let indexes = longs(&batch, "row_index");
+            for row in 0..batch.num_rows() {
+                rows.push(RowChange {
+                    version: versions[row].unwrap(),
+                    file_id: file_ids[row].clone().unwrap(),
+                    change: changes[row].clone().unwrap(),
+                    row_index: indexes[row],
+                });
+            }
+        }
+        rows.sort_by_key(|row| {
+            (
+                row.version,
+                row.file_id.clone(),
+                row.change.clone(),
+                row.row_index,
+            )
+        });
+        Ok(rows)
+    }
+
+    /// Stages T's reads. `files` lists the files that T's scans read. `None` stages no file list.
+    fn stage_reads(
+        txn: &mut Transaction<UpdateTable, Declarative>,
+        executor: &dyn ScopedPlanExecutor,
+        predicate: Option<PredicateRef>,
+        files: Option<&[&str]>,
+        whole_table: bool,
+    ) -> Result<()> {
+        let files = match files {
+            Some(files) => {
+                let rows = files.iter().map(|file| vec![(*file).into()]).collect();
+                let plan = PlanBuilder::values(FILE_ID_SCHEMA.clone(), rows)?.build()?;
+                Some(executor.execute_and_retain("read_files", plan)?)
+            }
+            None => None,
+        };
+        txn.reads(Reads {
+            predicate,
+            files,
+            whole_table,
+            partition_value_options: MapToStructOptions::default(),
+        });
+        Ok(())
+    }
+
+    /// The reads of T in the row change tests. The read file is `f.parquet`.
+    #[derive(Clone, Copy, Debug)]
+    enum StagedReads {
+        /// T ran no scan, so `Reads` is absent.
+        NoReads,
+        /// T's `Reads` has no read files, and T didn't read the whole table.
+        NoFiles,
+        /// T read `f.parquet`.
+        ReadFile,
+        /// T read the whole table, and no file.
+        WholeTable,
+    }
+
+    fn stage_scope(
+        txn: &mut Transaction<UpdateTable, Declarative>,
+        executor: &dyn ScopedPlanExecutor,
+        scope: StagedReads,
+    ) -> Result<()> {
+        match scope {
+            StagedReads::NoReads => Ok(()),
+            StagedReads::NoFiles => stage_reads(txn, executor, None, None, false),
+            StagedReads::ReadFile => stage_reads(txn, executor, None, Some(&["f.parquet"]), false),
+            StagedReads::WholeTable => stage_reads(txn, executor, None, None, true),
+        }
+    }
+
+    /// A predicate that is true when the `id` column equals `value`.
+    fn id_equals(value: i64) -> PredicateRef {
+        Arc::new(Predicate::eq(col!("id"), lit(value)))
+    }
+
+    /// The `stats` JSON of a file of three rows, whose `column` ranges from `min` to `max`.
+    fn stats_for(column: &str, min: i64, max: i64) -> String {
+        json!({
+            "numRecords": 3,
+            "minValues": {column: min},
+            "maxValues": {column: max},
+            "nullCount": {column: 0},
+        })
+        .to_string()
+    }
+
+    /// A winner `add` of `path` with `stats`, which is a JSON string.
+    fn add_with_stats(path: &str, stats: String, data_change: bool) -> Value {
+        json!({"add": {
+            "path": path,
+            "partitionValues": {},
+            "size": 1,
+            "modificationTime": 1,
+            "dataChange": data_change,
+            "stats": stats,
+        }})
+    }
+
+    #[rstest]
+    #[case::no_reads(StagedReads::NoReads, Vec::new())]
+    #[case::no_read_files(StagedReads::NoFiles, Vec::new())]
+    #[case::read_file(
+        StagedReads::ReadFile,
+        vec![
+            row_change(1, "f.parquet", "delete", Some(5)),
+            row_change(1, "f.parquet", "delete", Some(7)),
+        ],
+    )]
+    #[case::whole_table(
+        StagedReads::WholeTable,
+        vec![
+            row_change(1, "f.parquet", "delete", Some(5)),
+            row_change(1, "f.parquet", "delete", Some(7)),
+            row_change(2, "g.parquet", "delete", Some(1)),
+        ],
+    )]
+    fn dv_update_deletes_follow_the_read_scope(
+        #[case] scope: StagedReads,
+        #[case] expected: Vec<RowChange>,
+    ) -> Result<()> {
+        let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let mut txn = declarative_append(&url, &engine)?;
+        stage_scope(&mut txn, &executor, scope)?;
+        // Winner 1 deletes rows 5 and 7 of `f.parquet`. Winner 2 deletes row 1 of `g.parquet`.
+        let winners = [
+            (
+                1,
+                vec![
+                    commit_info(None),
+                    remove_json("f.parquet", Some(&inline_dv(&[2])?), true),
+                    add_json("f.parquet", Some(&inline_dv(&[2, 5, 7])?), true),
+                ],
+            ),
+            (
+                2,
+                vec![
+                    commit_info(None),
+                    remove_json("g.parquet", None, true),
+                    add_json("g.parquet", Some(&inline_dv(&[1])?), true),
+                ],
+            ),
+        ];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_row_changes(&executor)?;
+        let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(rows, expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::read_file(
+        StagedReads::ReadFile,
+        vec![row_change(1, "f.parquet", "delete", None)],
+    )]
+    #[case::whole_table(
+        StagedReads::WholeTable,
+        vec![
+            row_change(1, "f.parquet", "delete", None),
+            row_change(1, "g.parquet", "delete", None),
+        ],
+    )]
+    fn remove_deletes_every_row_of_the_file(
+        #[case] scope: StagedReads,
+        #[case] expected: Vec<RowChange>,
+    ) -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let mut txn = declarative_append(&url, &engine)?;
+        stage_scope(&mut txn, &executor, scope)?;
+        let winners = [(
+            1,
+            vec![
+                commit_info(None),
+                remove_json("f.parquet", None, true),
+                remove_json("g.parquet", None, true),
+            ],
+        )];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_row_changes(&executor)?;
+        let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(rows, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_predicate_every_winner_add_inserts_its_rows() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let mut txn = declarative_append(&url, &engine)?;
+        stage_reads(&mut txn, &executor, None, Some(&["f.parquet"]), false)?;
+        let winners = [
+            (
+                1,
+                vec![
+                    commit_info(None),
+                    add_with_stats("low.parquet", stats_for("id", 1, 3), true),
+                    add_json("no_stats.parquet", None, true),
+                ],
+            ),
+            (
+                2,
+                vec![
+                    commit_info(None),
+                    add_with_stats("high.parquet", stats_for("id", 4, 9), true),
+                ],
+            ),
+        ];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_row_changes(&executor)?;
+        let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(
+            rows,
+            vec![
+                row_change(1, "low.parquet", "insert", None),
+                row_change(1, "no_stats.parquet", "insert", None),
+                row_change(2, "high.parquet", "insert", None),
+            ]
+        );
+        Ok(())
+    }
+    #[test]
+    fn restored_rows_insert_their_row_indexes() -> Result<()> {
+        let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let mut txn = declarative_append(&url, &engine)?;
+        stage_reads(&mut txn, &executor, None, Some(&["r.parquet"]), false)?;
+        // Winner 1 restores row 2 of `r.parquet`, and deletes nothing.
+        let winners = [(
+            1,
+            vec![
+                commit_info(None),
+                remove_json("r.parquet", Some(&inline_dv(&[2, 4])?), true),
+                add_json("r.parquet", Some(&inline_dv(&[4])?), true),
+            ],
+        )];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_row_changes(&executor)?;
+        let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(rows, vec![row_change(1, "r.parquet", "insert", Some(2))]);
+        Ok(())
+    }
+
+    /// A winner commit with a `dv_update` of `path`, whose deletion vector goes from `old` to
+    /// `new`. The new `add` carries `stats`.
+    fn dv_update_commit(path: &str, old: &[u64], new: &[u64], stats: String) -> Result<Vec<Value>> {
+        let mut add = add_json(path, Some(&inline_dv(new)?), true);
+        add["add"]["stats"] = json!(stats);
+        Ok(vec![
+            commit_info(None),
+            remove_json(path, Some(&inline_dv(old)?), true),
+            add,
+        ])
+    }
+
+    #[test]
+    fn no_scan_gives_no_rows_for_a_winner_add() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let winners = [(
+            1,
+            vec![commit_info(None), add_json("h.parquet", None, true)],
+        )];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_row_changes(&executor)?;
+        let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert!(rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn whole_table_read_inserts_every_winner_add_and_restore() -> Result<()> {
+        let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let mut txn = declarative_append(&url, &engine)?;
+        // The predicate is `id = 2`, which neither stats range holds. A whole-table read ignores
+        // the predicate. T's scan returned no file.
+        stage_reads(&mut txn, &executor, Some(id_equals(2)), Some(&[]), true)?;
+        let winners = [
+            (
+                1,
+                vec![
+                    commit_info(None),
+                    add_with_stats("high.parquet", stats_for("id", 4, 9), true),
+                ],
+            ),
+            (
+                2,
+                dv_update_commit("v.parquet", &[2, 4], &[4], stats_for("id", 4, 9))?,
+            ),
+        ];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_row_changes(&executor)?;
+        let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(
+            rows,
+            vec![
+                row_change(1, "high.parquet", "insert", None),
+                row_change(2, "v.parquet", "insert", Some(2)),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn actions_without_data_change_give_no_rows() -> Result<()> {
+        let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let mut txn = declarative_append(&url, &engine)?;
+        stage_reads(
+            &mut txn,
+            &executor,
+            None,
+            Some(&["f.parquet", "r.parquet"]),
+            false,
+        )?;
+        let winners = [
+            (
+                1,
+                vec![
+                    commit_info(None),
+                    remove_json("f.parquet", Some(&inline_dv(&[2])?), false),
+                    add_json("f.parquet", Some(&inline_dv(&[2, 5])?), false),
+                ],
+            ),
+            (
+                2,
+                vec![
+                    commit_info(None),
+                    remove_json("r.parquet", Some(&inline_dv(&[2, 4])?), false),
+                    add_json("r.parquet", Some(&inline_dv(&[4])?), false),
+                    add_with_stats("h.parquet", stats_for("id", 1, 3), false),
+                ],
+            ),
+        ];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_row_changes(&executor)?;
+        let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
 
         assert!(rows.is_empty());
         Ok(())
