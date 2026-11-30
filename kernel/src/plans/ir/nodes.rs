@@ -1395,9 +1395,7 @@ impl LoadDeletionVectors {
 
     /// Returns the input schema, which is [`Self::schema`] without its last field.
     pub(crate) fn input_schema(&self) -> KernelResult<SchemaRef> {
-        let input_len = self.schema.num_fields().saturating_sub(1);
-        let fields = self.schema.fields().take(input_len).cloned();
-        Ok(Arc::new(StructType::try_new(fields)?))
+        schema_without_appended_field(&self.schema)
     }
 }
 
@@ -1522,6 +1520,11 @@ impl WriteDeletionVectors {
             )));
         }
         Ok(())
+    }
+
+    /// Returns the input schema, which is [`Self::schema`] without its last field.
+    pub(crate) fn input_schema(&self) -> KernelResult<SchemaRef> {
+        schema_without_appended_field(&self.schema)
     }
 }
 
@@ -1686,6 +1689,13 @@ fn validate_dv_column<'a>(
         &DELETION_VECTOR_DATA_TYPE,
     )?;
     Ok(field)
+}
+
+/// Returns `schema` without its last field, the field that a node appends to its input.
+fn schema_without_appended_field(schema: &SchemaRef) -> KernelResult<SchemaRef> {
+    let input_len = schema.num_fields().saturating_sub(1);
+    let fields = schema.fields().take(input_len).cloned();
+    Ok(Arc::new(StructType::try_new(fields)?))
 }
 
 #[cfg(test)]

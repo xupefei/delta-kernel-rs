@@ -157,6 +157,13 @@ impl KernelDeletionVector {
     }
 }
 
+impl From<RoaringTreemap> for KernelDeletionVector {
+    /// Wraps `dv` without inserting its indexes again.
+    fn from(dv: RoaringTreemap) -> Self {
+        Self { dv }
+    }
+}
+
 impl DeletionVector for KernelDeletionVector {
     type IndexIterator = roaring::treemap::IntoIter;
 
@@ -440,6 +447,17 @@ mod tests {
     fn test_kernel_deletion_vector_add_indexes() {
         let mut dv = KernelDeletionVector::new();
         dv.add_deleted_row_indexes([1u64, 5, 10]);
+
+        assert_eq!(dv.cardinality(), 3);
+        assert_eq!(
+            dv.into_iter().collect::<RoaringTreemap>(),
+            RoaringTreemap::from_iter([1, 5, 10])
+        );
+    }
+
+    #[test]
+    fn test_kernel_deletion_vector_from_treemap() {
+        let dv = KernelDeletionVector::from(RoaringTreemap::from_iter([1, 5, 10]));
 
         assert_eq!(dv.cardinality(), 3);
         assert_eq!(

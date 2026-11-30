@@ -23,8 +23,10 @@ use super::prefix_sum::eval_prefix_sum;
 use super::storage::SyncStorageHandler;
 use super::{put_bytes, read_files_arrow};
 use crate::actions::deletion_vector::{
-    DeletionVectorDescriptor, check_bitmap_positions, encode_bitmap_data, read_dv_file,
+    DeletionVectorDescriptor, DeletionVectorPath, check_bitmap_positions, encode_bitmap_data,
+    parse_bitmap_data, read_dv_file,
 };
+use crate::actions::deletion_vector_writer::{KernelDeletionVector, StreamingDeletionVectorWriter};
 use crate::actions::visitors::visit_deletion_vector_at;
 use crate::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Int64Array, ListArray, RecordBatch, StringArray,
@@ -39,8 +41,8 @@ use crate::engine::arrow_expression::evaluate_expression::{
 };
 use crate::engine::arrow_expression::{ArrowEvaluationHandler, extract_column};
 use crate::engine::arrow_utils::{
-    coerce_columns_to_schema, fix_record_batch_nested_null_masks, to_json_bytes, to_parquet_bytes,
-    validate_file_values_for_write,
+    as_logical_binary, coerce_columns_to_schema, fix_record_batch_nested_null_masks, to_json_bytes,
+    to_parquet_bytes, validate_file_values_for_write,
 };
 use crate::engine::data_file_writer_options;
 use crate::engine_data::{EngineData, GetData, RowVisitor, TypedGetData as _};
@@ -48,11 +50,15 @@ use crate::expressions::{ArrayData, ColumnName, PredicateRef, Scalar};
 use crate::object_store::DynObjectStore;
 use crate::plans::ir::nodes::{
     DynamicScan, FILE_META_SCHEMA, FileType, LoadDeletionVectors, Operator, Project, RelationId,
-    RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteDeletionVectors,
+    WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult, ScopedPlanExecutor};
-use crate::schema::{ArrayType, ColumnNamesAndTypes, DataType, SchemaRef, StructType, ToSchema};
+use crate::schema::{
+    ArrayType, ColumnNamesAndTypes, DataType, SchemaRef, StructType, ToSchema, schema_ref,
+};
+use crate::utils::random_alphanumeric_prefix;
 use crate::{
     EvaluationHandler as _, FileMeta, FilteredEngineData, KernelError, KernelResult,
     KernelResultIterator, StorageHandler,
@@ -279,9 +285,9 @@ impl SyncPlanExecutor {
             Operator::LoadDeletionVectors(load) => {
                 self.eval_load_deletion_vectors(&load, &results[inputs[0]])
             }
-            Operator::WriteDeletionVectors(_) => Err(KernelError::unsupported(
-                "SyncPlanExecutor WriteDeletionVectors",
-            )),
+            Operator::WriteDeletionVectors(write) => {
+                self.eval_write_deletion_vectors(&write, &results[inputs[0]])
+            }
             Operator::WriteJson(write) => {
                 self.eval_write_json(&write, inputs.iter().flat_map(|&i| results[i].iter()))
             }
@@ -504,6 +510,85 @@ impl SyncPlanExecutor {
             .collect()
     }
 
+    /// Writes the bitmap of each input row into one new DV file, and appends each row's
+    /// descriptor. No file is written when the input has no rows.
+    fn eval_write_deletion_vectors(
+        &self,
+        write: &WriteDeletionVectors,
+        input: &[RecordBatch],
+    ) -> KernelResult<Vec<RecordBatch>> {
+        // Run every step that can fail before the write, so an error leaves no file. A struct
+        // literal skips `WriteDeletionVectors::try_new`, so the node is validated here too.
+        let input_schema = write.input_schema()?;
+        write.validate_input(&input_schema)?;
+        let arrow_input_schema: ArrowSchema = input_schema.as_ref().try_into_arrow()?;
+        for batch in input {
+            validate_input_batch(batch, &arrow_input_schema, None)?;
+        }
+        let output_field = write.schema.fields().last().ok_or_else(|| {
+            KernelError::internal_error("write deletion vectors schema has no output column")
+        })?;
+        let descriptor_field: Field = output_field.try_into_arrow()?;
+        let descriptor_schema = schema_ref! {
+            not_null (write.output.clone()): (DeletionVectorDescriptor::to_schema()),
+        };
+        let row_count: usize = input.iter().map(RecordBatch::num_rows).sum();
+        if row_count == 0 {
+            return Ok(vec![]);
+        }
+        let mut bitmaps = Vec::with_capacity(row_count);
+        for batch in input {
+            bitmaps.extend(parse_bitmap_column(batch, &write.bitmap_column)?);
+        }
+
+        let prefix = write
+            .random_prefix_length
+            .map(random_alphanumeric_prefix)
+            .unwrap_or_default();
+        let dv_path = DeletionVectorPath::new(write.table_root.clone(), prefix);
+        let mut dv_bytes = Vec::new();
+        let mut dv_writer = StreamingDeletionVectorWriter::new(&mut dv_bytes);
+        let results = bitmaps
+            .into_iter()
+            .map(|bitmap| dv_writer.write_deletion_vector(KernelDeletionVector::from(bitmap)))
+            .collect::<KernelResult<Vec<_>>>()?;
+        dv_writer.finalize()?;
+
+        let mut descriptors = results
+            .into_iter()
+            .map(|result| Scalar::from(result.to_descriptor(&dv_path)));
+        // No input data can make the steps below fail. The checks above fix the input columns and
+        // the output field, and the descriptors match the row count.
+        let batches = input
+            .iter()
+            .map(|batch| {
+                let rows = descriptors
+                    .by_ref()
+                    .take(batch.num_rows())
+                    .map(|descriptor| vec![descriptor])
+                    .collect();
+                let descriptor_column =
+                    values_to_record_batch(Values::new(Arc::clone(&descriptor_schema), rows))?;
+                append_column(
+                    batch,
+                    descriptor_field.clone(),
+                    Arc::clone(descriptor_column.column(0)),
+                )
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+
+        // `put_bytes` with `overwrite = false` creates the file only if it does not exist. The file
+        // is stored last, so an error above leaves no file. `write_file_result` is create-only only
+        // when its caller passes `overwrite = false`.
+        put_bytes(
+            self.storage.store(),
+            &dv_path.absolute_path()?,
+            Bytes::from(dv_bytes),
+            false,
+        )?;
+        Ok(batches)
+    }
+
     fn eval_relation_source(
         &self,
         relation_ref: &RelationRef,
@@ -681,6 +766,26 @@ impl<'a> NestedColumn<'a> {
 /// `visit_deletion_vector_at` reads them.
 static DV_LEAVES: LazyLock<ColumnNamesAndTypes> =
     LazyLock::new(|| DeletionVectorDescriptor::to_schema().leaves(None::<&str>));
+
+/// Parses the `bitmapData` of each row of `bitmap_column`. The column may hold any BINARY layout.
+/// A NULL value is an error, because the node requires the column to be non-nullable.
+fn parse_bitmap_column(
+    batch: &RecordBatch,
+    bitmap_column: &ColumnName,
+) -> KernelResult<Vec<RoaringTreemap>> {
+    let column = extract_column(batch, bitmap_column.path())?;
+    let bitmaps = as_logical_binary(&column, format!("bitmap column `{bitmap_column}`"))?;
+    (0..bitmaps.len())
+        .map(|row| {
+            if bitmaps.is_null(row) {
+                return Err(KernelError::generic(format!(
+                    "bitmap column `{bitmap_column}` holds a NULL bitmap"
+                )));
+            }
+            parse_bitmap_data(bitmaps.value(row))
+        })
+        .collect()
+}
 
 /// Decodes the deletion vector descriptor of each row in `dv_column`. A row yields `None` when
 /// the column or one of its ancestors is NULL, or when every descriptor field is NULL.
@@ -1049,6 +1154,8 @@ fn values_to_record_batch(values: Values) -> KernelResult<RecordBatch> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZero;
+
     use rstest::rstest;
     use test_utils::assert_batches_sorted_eq;
     use url::Url;
@@ -2356,6 +2463,77 @@ mod tests {
         Ok(bitmaps_of(&run_plan_checked(plan)?))
     }
 
+    /// Returns every file under `dir`, at any depth.
+    fn files_under(dir: &std::path::Path) -> KernelResult<Vec<std::path::PathBuf>> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                files.extend(files_under(&path)?);
+            } else {
+                files.push(path);
+            }
+        }
+        Ok(files)
+    }
+
+    /// A non-nullable `bitmap` BINARY column, the input of `write_deletion_vectors`.
+    fn bitmap_schema() -> SchemaRef {
+        schema_ref! { not_null "bitmap": BINARY }
+    }
+
+    /// A one-row batch whose `bitmap` column holds `bitmap` in the Arrow `layout`.
+    fn bitmap_batch_in_layout(
+        layout: &ArrowDataType,
+        bitmap: &RoaringTreemap,
+    ) -> KernelResult<RecordBatch> {
+        let encoded = encode_bitmap_data(bitmap)?;
+        let column = cast(&BinaryArray::from_iter_values([encoded]), layout)?;
+        Ok(RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new(
+                "bitmap",
+                layout.clone(),
+                false,
+            )])),
+            vec![column],
+        )?)
+    }
+
+    /// Returns a builder that writes one DV per entry of `bitmaps`, each entry holding row indexes.
+    fn dv_write_builder(
+        table_root: &Url,
+        prefix: Option<NonZero<usize>>,
+        bitmaps: &[&[u64]],
+    ) -> KernelResult<PlanBuilder> {
+        let rows = bitmaps
+            .iter()
+            .map(|indexes| {
+                let bitmap =
+                    encode_bitmap_data(&RoaringTreemap::from_iter(indexes.iter().copied()))?;
+                Ok(vec![Scalar::Binary(bitmap)])
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        PlanBuilder::values(bitmap_schema(), rows)?.write_deletion_vectors(
+            table_root.clone(),
+            prefix,
+            column_name!("bitmap"),
+            "dv",
+        )
+    }
+
+    /// Decodes the `dv` descriptor of every row in `batches`.
+    fn written_descriptors(batches: &[RecordBatch]) -> KernelResult<Vec<DeletionVectorDescriptor>> {
+        let mut descriptors = Vec::new();
+        for batch in batches {
+            for descriptor in dv_descriptors(batch, &column_name!("dv"))? {
+                descriptors.push(descriptor.ok_or_else(|| {
+                    KernelError::generic("written descriptor column holds a NULL row")
+                })?);
+            }
+        }
+        Ok(descriptors)
+    }
+
     /// Parses the `bitmap` column of `batches`, one bitmap per row.
     fn bitmaps_of(batches: &[RecordBatch]) -> Vec<RoaringTreemap> {
         batches
@@ -2889,6 +3067,392 @@ mod tests {
         assert!(descriptor.path_or_inline_dv.starts_with(prefix));
         let bitmaps = load_bitmaps(&table_root, vec![Scalar::from(descriptor)])?;
         assert_eq!(bitmaps, vec![RoaringTreemap::from_iter([5, 6])]);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::no_prefix(None, 0)]
+    #[case::prefix_of_two(NonZero::new(2), 2)]
+    fn write_deletion_vectors_writes_one_file_at_contract_path(
+        #[case] prefix: Option<NonZero<usize>>,
+        #[case] prefix_len: usize,
+    ) -> KernelResult<()> {
+        let (dir, table_root, _) = temp_dv_table()?;
+        let plan = dv_write_builder(&table_root, prefix, &[&[0, 9], &[2, 3, 4], &[7]])?.build()?;
+        let batches = run_plan_checked(plan)?;
+
+        let files = files_under(dir.path())?;
+        let [file] = files.as_slice() else {
+            panic!("expected one DV file, found {files:?}");
+        };
+        let relative = file.strip_prefix(dir.path()).unwrap();
+        let directory = relative.parent().unwrap().to_string_lossy().into_owned();
+        assert_eq!(directory.len(), prefix_len);
+        assert!(directory.chars().all(|c| c.is_ascii_alphanumeric()));
+        let file_name = relative.file_name().unwrap().to_string_lossy().into_owned();
+        let uuid_text = file_name
+            .strip_prefix("deletion_vector_")
+            .and_then(|name| name.strip_suffix(".bin"))
+            .expect("DV file name has the contract form");
+        let dv_uuid = uuid::Uuid::parse_str(uuid_text).expect("DV file name holds a UUID");
+
+        let expected_path = format!("{directory}{}", z85::encode(dv_uuid.as_bytes()));
+        let descriptors = written_descriptors(&batches)?;
+        assert_eq!(descriptors.len(), 3);
+        for descriptor in &descriptors {
+            assert_eq!(
+                descriptor.storage_type,
+                DeletionVectorStorageType::PersistedRelative
+            );
+            assert_eq!(descriptor.path_or_inline_dv, expected_path);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_deletion_vectors_descriptors_read_back_their_bitmaps() -> KernelResult<()> {
+        let (_dir, table_root, _) = temp_dv_table()?;
+        let bitmaps: [&[u64]; 3] = [&[0, 9], &[2, 3, 4], &[7]];
+        let plan = dv_write_builder(&table_root, None, &bitmaps)?.build()?;
+        let batches = run_plan_checked(plan)?;
+
+        let executor = SyncPlanExecutor::default();
+        let descriptors = written_descriptors(&batches)?;
+        assert_eq!(descriptors.len(), bitmaps.len());
+        for (descriptor, indexes) in descriptors.iter().zip(bitmaps) {
+            let bitmap = descriptor.read(executor.storage.clone(), &table_root)?;
+            assert_eq!(bitmap, RoaringTreemap::from_iter(indexes.iter().copied()));
+            assert_eq!(descriptor.cardinality, indexes.len() as i64);
+        }
+        // The first DV follows the version byte. Each later DV starts further into the file.
+        assert_eq!(descriptors[0].offset, Some(1));
+        assert!(descriptors.windows(2).all(|w| w[0].offset < w[1].offset));
+        Ok(())
+    }
+
+    #[test]
+    fn write_deletion_vectors_spans_batches_including_an_empty_one() -> KernelResult<()> {
+        let (_dir, table_root, _) = temp_dv_table()?;
+        let schema = bitmap_schema();
+        let write = WriteDeletionVectors::try_new(
+            &schema,
+            table_root.clone(),
+            None,
+            column_name!("bitmap"),
+            "dv",
+        )?;
+        let arrow_schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
+        let batch = |bitmaps: &[&[u64]]| -> KernelResult<RecordBatch> {
+            let values = bitmaps
+                .iter()
+                .map(|indexes| {
+                    encode_bitmap_data(&RoaringTreemap::from_iter(indexes.iter().copied()))
+                })
+                .collect::<KernelResult<Vec<_>>>()?;
+            let column = BinaryArray::from_iter_values(values);
+            Ok(RecordBatch::try_new(
+                Arc::new(arrow_schema.clone()),
+                vec![Arc::new(column)],
+            )?)
+        };
+        let input = vec![batch(&[&[0, 9], &[2, 3, 4]])?, batch(&[])?, batch(&[&[7]])?];
+
+        let executor = SyncPlanExecutor::default();
+        let outputs = executor.eval_write_deletion_vectors(&write, &input)?;
+        assert_eq!(
+            outputs
+                .iter()
+                .map(RecordBatch::num_rows)
+                .collect::<Vec<_>>(),
+            vec![2, 0, 1]
+        );
+
+        let descriptors = written_descriptors(&outputs)?;
+        let expected: [&[u64]; 3] = [&[0, 9], &[2, 3, 4], &[7]];
+        assert_eq!(descriptors.len(), expected.len());
+        for (descriptor, indexes) in descriptors.iter().zip(expected) {
+            let bitmap = descriptor.read(executor.storage.clone(), &table_root)?;
+            assert_eq!(bitmap, RoaringTreemap::from_iter(indexes.iter().copied()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_deletion_vectors_then_load_yields_the_written_bitmaps() -> KernelResult<()> {
+        let (_dir, table_root, _) = temp_dv_table()?;
+        let bitmaps: [&[u64]; 2] = [&[1, 5], &[0, 9, 10]];
+        let plan = dv_write_builder(&table_root, NonZero::new(2), &bitmaps)?
+            .load_deletion_vectors(table_root.clone(), column_name!("dv"), "loaded")?
+            .build()?;
+        let batches = run_plan_checked(plan)?;
+        let mut rows = 0;
+        for batch in &batches {
+            let written = batch.column_by_name("bitmap").unwrap().as_binary::<i32>();
+            let loaded = batch.column_by_name("loaded").unwrap().as_binary::<i32>();
+            for row in 0..batch.num_rows() {
+                assert_eq!(
+                    parse_bitmap_data(loaded.value(row))?,
+                    parse_bitmap_data(written.value(row))?
+                );
+            }
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, bitmaps.len());
+        Ok(())
+    }
+
+    #[test]
+    fn write_deletion_vectors_without_rows_writes_no_file() -> KernelResult<()> {
+        let (dir, table_root, _) = temp_dv_table()?;
+        let write = WriteDeletionVectors::try_new(
+            &bitmap_schema(),
+            table_root,
+            None,
+            column_name!("bitmap"),
+            "dv",
+        )?;
+        let empty_input: ArrowSchema = bitmap_schema().as_ref().try_into_arrow()?;
+        let input = [RecordBatch::new_empty(Arc::new(empty_input))];
+
+        let batches = SyncPlanExecutor::default().eval_write_deletion_vectors(&write, &input)?;
+
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        assert!(files_under(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::too_short(vec![1, 2], "at least 4 bytes")]
+    #[case::invalid_magic(vec![0, 0, 0, 0, 1, 2, 3, 4], "Invalid magic")]
+    #[case::position_above_i64_max(
+        encode_bitmap_data(&RoaringTreemap::from_iter([1u64 << 63])).unwrap(),
+        "is above i64::MAX",
+    )]
+    fn write_deletion_vectors_rejects_malformed_bitmap_without_writing(
+        #[case] malformed: Vec<u8>,
+        #[case] needle: &str,
+    ) -> KernelResult<()> {
+        let (dir, table_root, _) = temp_dv_table()?;
+        // The first row is valid, so only the second row causes the failure.
+        let valid = encode_bitmap_data(&RoaringTreemap::from_iter([1u64]))?;
+        let plan = PlanBuilder::values(
+            bitmap_schema(),
+            vec![vec![Scalar::Binary(valid)], vec![Scalar::Binary(malformed)]],
+        )?
+        .write_deletion_vectors(table_root, None, column_name!("bitmap"), "dv")?
+        .build()?;
+
+        let result = run_plan_checked(plan);
+        let Err(err) = &result else {
+            panic!("expected an error, got {result:?}");
+        };
+        assert!(
+            matches!(err.without_backtrace(), KernelError::DeletionVector(_)),
+            "unexpected error: {err}"
+        );
+        assert_result_error_with_message(result, needle);
+        assert!(files_under(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::large_binary(ArrowDataType::LargeBinary)]
+    #[case::binary_view(ArrowDataType::BinaryView)]
+    fn write_deletion_vectors_accepts_bitmap_in_any_binary_layout(
+        #[case] layout: ArrowDataType,
+    ) -> KernelResult<()> {
+        let (_dir, table_root, _) = temp_dv_table()?;
+        let write = WriteDeletionVectors::try_new(
+            &bitmap_schema(),
+            table_root.clone(),
+            None,
+            column_name!("bitmap"),
+            "dv",
+        )?;
+        let input = bitmap_batch_in_layout(&layout, &RoaringTreemap::from_iter([2u64, 8]))?;
+
+        let executor = SyncPlanExecutor::default();
+        let outputs = executor.eval_write_deletion_vectors(&write, &[input])?;
+
+        let descriptors = written_descriptors(&outputs)?;
+        let [descriptor] = descriptors.as_slice() else {
+            panic!("expected one descriptor, found {}", descriptors.len());
+        };
+        let bitmap = descriptor.read(executor.storage.clone(), &table_root)?;
+        assert_eq!(bitmap, RoaringTreemap::from_iter([2, 8]));
+        Ok(())
+    }
+
+    /// A nullable `bitmap` column whose second row is NULL. The node requires a NOT NULL column,
+    /// so the schema check rejects the batch.
+    fn nullable_bitmap_input() -> KernelResult<RecordBatch> {
+        let valid = encode_bitmap_data(&RoaringTreemap::from_iter([1u64]))?;
+        Ok(RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new(
+                "bitmap",
+                ArrowDataType::Binary,
+                true,
+            )])),
+            vec![Arc::new(BinaryArray::from_opt_vec(vec![
+                Some(valid.as_slice()),
+                None,
+            ]))],
+        )?)
+    }
+
+    /// A batch with an extra column that the write node's input schema does not have.
+    fn mismatched_batch_input() -> KernelResult<RecordBatch> {
+        let bitmap = encode_bitmap_data(&RoaringTreemap::from_iter([1u64]))?;
+        Ok(RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("bitmap", ArrowDataType::Binary, false),
+                Field::new("extra", ArrowDataType::Int32, true),
+            ])),
+            vec![
+                Arc::new(BinaryArray::from_iter_values([bitmap])),
+                Arc::new(Int32Array::from(vec![7])),
+            ],
+        )?)
+    }
+
+    /// A batch whose BINARY column is named `bitmap_renamed`, not `bitmap`.
+    fn renamed_bitmap_input() -> KernelResult<RecordBatch> {
+        let bitmap = encode_bitmap_data(&RoaringTreemap::from_iter([1u64]))?;
+        Ok(RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new(
+                "bitmap_renamed",
+                ArrowDataType::Binary,
+                false,
+            )])),
+            vec![Arc::new(BinaryArray::from_iter_values([bitmap]))],
+        )?)
+    }
+
+    /// A batch whose `bitmap` column is INT rather than BINARY.
+    fn wrong_type_input() -> KernelResult<RecordBatch> {
+        Ok(RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new(
+                "bitmap",
+                ArrowDataType::Int32,
+                false,
+            )])),
+            vec![Arc::new(Int32Array::from(vec![7]))],
+        )?)
+    }
+
+    #[rstest]
+    #[case::nullable_bitmap_column(
+        nullable_bitmap_input(),
+        |err: &KernelError| matches!(err, KernelError::Schema(_)),
+    )]
+    #[case::renamed_bitmap_column(
+        renamed_bitmap_input(),
+        |err: &KernelError| matches!(err, KernelError::Schema(_)),
+    )]
+    #[case::mismatched_batch(
+        mismatched_batch_input(),
+        |err: &KernelError| matches!(err, KernelError::Schema(_)),
+    )]
+    #[case::wrong_type(
+        wrong_type_input(),
+        |err: &KernelError| matches!(err, KernelError::Schema(_)),
+    )]
+    fn write_deletion_vectors_rejects_invalid_input_without_writing(
+        #[case] input: KernelResult<RecordBatch>,
+        #[case] is_expected_variant: ErrorVariantCheck,
+    ) -> KernelResult<()> {
+        let (dir, table_root, _) = temp_dv_table()?;
+        let write = WriteDeletionVectors::try_new(
+            &bitmap_schema(),
+            table_root,
+            None,
+            column_name!("bitmap"),
+            "dv",
+        )?;
+
+        let result = SyncPlanExecutor::default().eval_write_deletion_vectors(&write, &[input?]);
+
+        let Err(err) = &result else {
+            panic!("expected an error, got {result:?}");
+        };
+        assert!(
+            is_expected_variant(err.without_backtrace()),
+            "unexpected error: {err}"
+        );
+        assert!(files_under(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn write_deletion_vectors_rejects_root_without_trailing_slash_without_writing()
+    -> KernelResult<()> {
+        let dir = tempfile::tempdir()?;
+        // `Url::join` drops the last segment of a root without a trailing `/`. Without the check,
+        // the file would land in `dir` rather than under the table.
+        let table_root = Url::from_file_path(dir.path().join("t")).unwrap();
+        // A struct literal skips `WriteDeletionVectors::try_new`, so the node validates its root.
+        let write = WriteDeletionVectors {
+            table_root,
+            random_prefix_length: None,
+            bitmap_column: column_name!("bitmap"),
+            output: "dv".to_string(),
+            schema: schema_ref! {
+                not_null "bitmap": BINARY,
+                not_null "dv": (DeletionVectorDescriptor::to_schema()),
+            },
+        };
+        let input =
+            bitmap_batch_in_layout(&ArrowDataType::Binary, &RoaringTreemap::from_iter([1u64]))?;
+
+        let result = SyncPlanExecutor::default().eval_write_deletion_vectors(&write, &[input]);
+
+        let Err(err) = &result else {
+            panic!("expected an error, got {result:?}");
+        };
+        assert!(
+            matches!(err.without_backtrace(), KernelError::Generic(_)),
+            "unexpected error: {err}"
+        );
+        assert_result_error_with_message(result, "must be hierarchical and end in `/`");
+        assert!(files_under(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::output_not_last_field(
+        "other",
+        StructField::not_null("dv", DeletionVectorDescriptor::to_schema())
+    )]
+    #[case::descriptor_type_mismatch("dv", StructField::not_null("dv", DataType::LONG))]
+    fn write_deletion_vectors_rejects_output_not_last_field_without_writing(
+        #[case] output: &str,
+        #[case] last_field: StructField,
+    ) -> KernelResult<()> {
+        let (dir, table_root, _) = temp_dv_table()?;
+        // A struct literal skips `WriteDeletionVectors::try_new`, so the node checks the output.
+        let write = WriteDeletionVectors {
+            table_root,
+            random_prefix_length: None,
+            bitmap_column: column_name!("bitmap"),
+            output: output.to_string(),
+            schema: Arc::new(StructType::try_new([
+                StructField::not_null("bitmap", DataType::BINARY),
+                last_field,
+            ])?),
+        };
+        let input =
+            bitmap_batch_in_layout(&ArrowDataType::Binary, &RoaringTreemap::from_iter([1u64]))?;
+
+        let result = SyncPlanExecutor::default().eval_write_deletion_vectors(&write, &[input]);
+
+        let Err(err) = &result else {
+            panic!("expected an error, got {result:?}");
+        };
+        assert!(
+            matches!(err.without_backtrace(), KernelError::Schema(_)),
+            "unexpected error: {err}"
+        );
+        assert!(files_under(dir.path())?.is_empty());
         Ok(())
     }
 }
