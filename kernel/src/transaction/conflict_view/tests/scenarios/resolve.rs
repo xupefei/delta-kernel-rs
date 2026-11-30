@@ -3,7 +3,7 @@
 //! The checks are [`FileLevelChecks`], or a [`SetChecks`] that answers with the plans of the test.
 
 use std::cell::Cell;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rstest::rstest;
 
@@ -12,15 +12,17 @@ use super::{CONFLICT_VERSION, Scenario, base_table, conflict_for, scenario_spec,
 use crate::KernelResult;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
 use crate::plans::{Operation, Plan, PlanExecutor, PlanResult, RelationRef, ScopedPlanExecutor};
-use crate::schema::{DataType, StructField, StructType};
+use crate::schema::{DataType, StructField, StructType, schema_ref};
+use crate::transaction::FILE_ID_SCHEMA;
 use crate::transaction::declarative::test_utils::{
-    assert_error_containing, declarative_append, stage_deleted_rows,
+    assert_error_containing, declarative_append, stage_deleted_rows, stage_new_dv, stage_scan_rows,
 };
-use crate::transaction::occ::{Conflict, ConflictKind, FileLevelChecks, OccCheck};
+use crate::transaction::occ::{Conflict, ConflictKind, FileLevelChecks, OccCheck, WinnerRule};
 use crate::transaction::rebase::{
     CONFLICT_VIOLATIONS_SCHEMA, ConflictChecks, DV_MERGES_SCHEMA, DeleteDelete,
     MERGED_DOMAINS_SCHEMA, Rebase,
 };
+use crate::unit_test_utils::metadata_action;
 
 /// A set of answers for the `ConflictChecks` methods. A file-level method without an answer uses
 /// [`FileLevelChecks`]. `merge_domains` without an answer merges no domain.
@@ -115,6 +117,16 @@ fn blind_append_winner(version: Version, path: &str) -> (Version, Vec<Value>) {
     )
 }
 
+/// Stages the read files `files`, and returns them as a relation of `executor`.
+fn stage_read_files(
+    executor: &dyn ScopedPlanExecutor,
+    files: &[&str],
+) -> KernelResult<RelationRef> {
+    let rows = files.iter().map(|file| vec![Scalar::from(*file)]).collect();
+    let plan = PlanBuilder::values(FILE_ID_SCHEMA.clone(), rows)?.build()?;
+    executor.execute_and_retain("read_files", plan)
+}
+
 /// The rows of a violation plan: one `(version, file_id)` row for each entry.
 fn violation_rows(rows: &[(i64, &str)]) -> KernelResult<PlanBuilder> {
     let rows = rows
@@ -164,6 +176,143 @@ fn assert_unsupported(result: Result<Rebase>, message: &str) -> Result<()> {
         |error| matches!(error, Error::Kernel(KernelError::Unsupported(_))),
         message,
     )
+}
+
+#[test]
+fn resolve_fails_the_read_append_of_a_file_level_conflict() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = conflict_for(
+        &url,
+        &engine,
+        &executor,
+        &scenario_spec(Scenario::DeletesInTwoFiles)?,
+    )?;
+
+    let conflict = failed(conflicted.resolve(&FileLevelChecks, &executor))?;
+
+    assert_eq!(conflict.version(), CONFLICT_VERSION);
+    assert_eq!(conflict.operation(), Some("DELETE"));
+    assert_eq!(conflict.kind(), ConflictKind::Occ(OccCheck::ReadAppend));
+    Ok(())
+}
+
+#[test]
+fn resolve_fails_a_metadata_winner_without_running_a_check() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
+    let metadata = metadata_action("test-table", &schema_ref! { nullable "id": LONG }, 0);
+    let metadata = serde_json::to_value(metadata).unwrap();
+    write_winners(
+        &url,
+        &[(CONFLICT_VERSION, vec![commit_info(None), metadata])],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let checks = SetChecks::default();
+
+    let conflict = failed(conflicted.resolve(&checks, &executor))?;
+
+    assert_eq!(
+        conflict.kind(),
+        ConflictKind::Winner(WinnerRule::MetadataChanged)
+    );
+    assert_eq!(checks.calls.get(), 0);
+    Ok(())
+}
+
+/// The metadata winner fails T before Kernel reads the deletion vector of the next winner.
+#[test]
+fn resolve_reports_a_metadata_winner_before_an_unreadable_winner_file() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
+    let metadata = metadata_action("test-table", &schema_ref! { nullable "id": LONG }, 0);
+    let metadata = serde_json::to_value(metadata).unwrap();
+    write_winners(
+        &url,
+        &[
+            (CONFLICT_VERSION, vec![commit_info(None), metadata]),
+            (CONFLICT_VERSION + 1, winner_with_unreadable_dv()?),
+        ],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    let conflict = failed(conflicted.resolve(&FileLevelChecks, &executor))?;
+
+    assert_eq!(conflict.version(), CONFLICT_VERSION);
+    assert_eq!(
+        conflict.kind(),
+        ConflictKind::Winner(WinnerRule::MetadataChanged)
+    );
+    Ok(())
+}
+
+/// SnapshotIsolation is refused before Kernel reads the deletion vector of a winner.
+#[test]
+fn resolve_rejects_snapshot_isolation_before_an_unreadable_winner_file() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    // The base table ends at version 2, so the isolation level is set at version 3.
+    write_isolation_level(&url, 3, Some("SnapshotIsolation"))?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
+    write_winners(&url, &[(4, winner_with_unreadable_dv()?)]);
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    assert_unsupported(
+        conflicted.resolve(&FileLevelChecks, &executor),
+        "does not support the table isolation level SnapshotIsolation",
+    )
+}
+
+/// A scoped executor that runs its plans on `inner` and records each plan. Setup runs on `inner`.
+/// The conflict relations must live in the scope that runs the checks.
+struct RecordingScope {
+    inner: ScopedSyncPlanExecutor,
+    plans: Mutex<Vec<String>>,
+}
+
+impl RecordingScope {
+    fn new(inner: ScopedSyncPlanExecutor) -> Self {
+        Self {
+            inner,
+            plans: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Returns how many recorded plans hold `probe`.
+    fn runs_of(&self, probe: &str) -> usize {
+        let plans = self.plans.lock().expect("the plan log is not poisoned");
+        plans.iter().filter(|plan| plan.contains(probe)).count()
+    }
+
+    fn record(&self, plan: &Plan) {
+        let plan = format!("{plan:?}");
+        self.plans
+            .lock()
+            .expect("the plan log is not poisoned")
+            .push(plan);
+    }
+}
+
+impl PlanExecutor for RecordingScope {
+    fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
+        if let Operation::QueryPlan(plan) = &op {
+            self.record(plan);
+        }
+        self.inner.execute_op(op)
+    }
+}
+
+impl ScopedPlanExecutor for RecordingScope {
+    fn execute_and_retain(&self, name: &str, plan: Plan) -> KernelResult<RelationRef> {
+        self.record(&plan);
+        self.inner.execute_and_retain(name, plan)
+    }
 }
 
 /// A scoped executor that runs every plan on `inner`, except the breach rows of `resolve`. It
@@ -219,6 +368,42 @@ fn resolve_reports_the_least_contract_breach() -> Result<()> {
     )
 }
 
+/// Each engine plan runs once. Each check plan holds a probe row that a filter removes, so no
+/// violation is found and the merges run.
+#[test]
+fn resolve_runs_each_engine_plan_once() -> Result<()> {
+    const READ_APPEND_PROBE: &str = "read-append-probe";
+    const READ_DELETE_PROBE: &str = "read-delete-probe";
+    const VIOLATIONS_PROBE: &str = "violations-probe";
+    const MERGES_PROBE: &str = "merges-probe";
+    let engine = SyncEngine::new();
+    let scope = RecordingScope::new(SyncPlanExecutor::default().get_scoped());
+    let (url, _dir) = base_table(&engine, &scope.inner)?;
+    let conflicted = conflict_for(
+        &url,
+        &engine,
+        &scope.inner,
+        &scenario_spec(Scenario::DeletesInTwoFiles)?,
+    )?;
+    let checks = SetChecks {
+        read_append: Some(violation_rows(&[(3, READ_APPEND_PROBE)])?.filter(Predicate::FALSE)?),
+        read_delete: Some(violation_rows(&[(3, READ_DELETE_PROBE)])?.filter(Predicate::FALSE)?),
+        violations: Some(violation_rows(&[(3, VIOLATIONS_PROBE)])?.filter(Predicate::FALSE)?),
+        merges: Some(merges_of(&[(MERGES_PROBE, true)])?),
+        ..no_violations()?
+    };
+
+    assert_invalid_state(
+        conflicted.resolve(&checks, &scope),
+        "leaves the conflict of file 'f' neither a violation nor a merge",
+    )?;
+    assert_eq!(scope.runs_of(READ_APPEND_PROBE), 1);
+    assert_eq!(scope.runs_of(READ_DELETE_PROBE), 1);
+    assert_eq!(scope.runs_of(VIOLATIONS_PROBE), 1);
+    assert_eq!(scope.runs_of(MERGES_PROBE), 1);
+    Ok(())
+}
+
 /// The breach reader rejects a breach row whose `file_id` is NULL.
 #[test]
 fn resolve_rejects_a_null_file_id_in_a_contract_breach() -> Result<()> {
@@ -238,6 +423,41 @@ fn resolve_rejects_a_null_file_id_in_a_contract_breach() -> Result<()> {
         conflicted.resolve(&no_violations()?, &scope),
         "ConflictChecks::delete_delete returns a NULL file_id",
     )
+}
+
+/// The least winner version fails first, then read-append, read-delete and delete-delete.
+#[rstest]
+#[case::least_version_first(&[(4, "g")], &[(3, "f")], &[], 3, OccCheck::ReadDelete)]
+#[case::read_append_before_read_delete(&[(3, "f")], &[(3, "f")], &[], 3, OccCheck::ReadAppend)]
+#[case::read_delete_before_delete_delete(&[], &[(3, "f")], &[(3, "f")], 3, OccCheck::ReadDelete)]
+fn resolve_reports_the_first_violation_in_the_stack_order(
+    #[case] read_append: &[(i64, &str)],
+    #[case] read_delete: &[(i64, &str)],
+    #[case] delete_delete: &[(i64, &str)],
+    #[case] version: Version,
+    #[case] check: OccCheck,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = conflict_for(
+        &url,
+        &engine,
+        &executor,
+        &scenario_spec(Scenario::DeletesInTwoFiles)?,
+    )?;
+    let checks = SetChecks {
+        read_append: Some(violation_rows(read_append)?),
+        read_delete: Some(violation_rows(read_delete)?),
+        violations: Some(violation_rows(delete_delete)?),
+        ..Default::default()
+    };
+
+    let conflict = failed(conflicted.resolve(&checks, &executor))?;
+
+    assert_eq!(conflict.version(), version);
+    assert_eq!(conflict.kind(), ConflictKind::Occ(check));
+    Ok(())
 }
 
 #[rstest]
@@ -372,6 +592,62 @@ fn resolve_stops_at_a_refused_merge(
 }
 
 #[test]
+fn resolve_fails_a_restore_with_a_read_append_at_winner_one() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    // T restores row 2 of `f`, and reads `f`. Winner 1 deletes row 3 of `f`.
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.ack_row_tracking_preservation();
+    txn.update_deletion_vectors_ref(
+        stage_new_dv(&executor, "f", &inline_dv(&[])?)?,
+        stage_scan_rows(&executor, &engine, &snapshot)?,
+    );
+    txn.reads(Reads {
+        predicate: None,
+        files: Some(stage_read_files(&executor, &["f"])?),
+        whole_table: false,
+        partition_value_options: MapToStructOptions::default(),
+    });
+    let winners = scenario_spec(Scenario::DeletesInTwoFiles)?.winners;
+    // Winner 1 is the first winner of the scenario.
+    write_winners(&url, &winners[..1]);
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    let conflict = failed(conflicted.resolve(&FileLevelChecks, &executor))?;
+
+    assert_eq!(conflict.version(), CONFLICT_VERSION);
+    assert_eq!(conflict.kind(), ConflictKind::Occ(OccCheck::ReadAppend));
+    Ok(())
+}
+
+#[test]
+fn resolve_fails_a_winner_that_removes_a_file_t_read() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
+    write_winners(
+        &url,
+        &[(
+            CONFLICT_VERSION,
+            vec![
+                json!({"commitInfo": {"operation": "DELETE"}}),
+                remove_json("f", Some(&inline_dv(&[2])?), true),
+            ],
+        )],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    let conflict = failed(conflicted.resolve(&FileLevelChecks, &executor))?;
+
+    assert_eq!(conflict.version(), CONFLICT_VERSION);
+    assert_eq!(conflict.kind(), ConflictKind::Occ(OccCheck::ReadDelete));
+    Ok(())
+}
+
+#[test]
 fn resolve_returns_unsupported_for_a_clean_blind_append() -> Result<()> {
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
@@ -405,4 +681,83 @@ fn resolve_guards_a_check_that_reports_nothing_for_a_rewrite_without_reads() -> 
         conflicted.resolve(&no_violations()?, &executor),
         "must pass the files that it read",
     )
+}
+
+#[test]
+fn resolve_in_another_scope_fails_with_the_executor_error() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = conflict_for(
+        &url,
+        &engine,
+        &executor,
+        &scenario_spec(Scenario::DeletesInTwoFiles)?,
+    )?;
+    let other_scope = SyncPlanExecutor::default().get_scoped();
+
+    let result = conflicted.resolve(&FileLevelChecks, &other_scope);
+
+    assert_error_containing(
+        result,
+        |error| matches!(error, Error::Kernel(KernelError::Generic(_))),
+        "unknown relation id",
+    )
+}
+
+#[test]
+fn resolve_fails_a_winner_that_removes_the_row_tracking_domain() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
+    write_winners(
+        &url,
+        &[(
+            CONFLICT_VERSION,
+            vec![
+                json!({"commitInfo": {"operation": "ALTER TABLE"}}),
+                json!({"domainMetadata": {
+                    "domain": "delta.rowTracking",
+                    "configuration": "{\"rowIdHighWaterMark\":20}",
+                    "removed": true
+                }}),
+            ],
+        )],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    assert_unsupported(
+        conflicted.resolve(&FileLevelChecks, &executor),
+        "removes the `delta.rowTracking` domain",
+    )
+}
+
+#[test]
+fn resolve_fails_a_domain_that_t_and_a_winner_both_set() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let txn =
+        declarative_append(&url, &engine)?.with_domain_metadata("d".to_string(), "{}".to_string());
+    write_winners(
+        &url,
+        &[(
+            CONFLICT_VERSION,
+            vec![
+                json!({"commitInfo": {"operation": "WRITE"}}),
+                json!({"domainMetadata": {"domain": "d", "configuration": "{}", "removed": false}}),
+            ],
+        )],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    let conflict = failed(conflicted.resolve(&FileLevelChecks, &executor))?;
+
+    assert_eq!(conflict.version(), CONFLICT_VERSION);
+    assert_eq!(
+        conflict.kind(),
+        ConflictKind::Winner(WinnerRule::DomainConflict)
+    );
+    Ok(())
 }
