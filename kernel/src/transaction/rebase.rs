@@ -16,11 +16,20 @@ use crate::transaction::declarative::FILE_ID_NAME;
 use crate::transaction::occ::Conflict;
 use crate::transaction::{Declarative, Transaction, UpdateTable};
 
+mod resolve;
+
 /// The engine's conflict checks for a declarative transaction T that lost a commit race.
 ///
 /// Each method returns plans over `view`. `delete_delete` returns a [`DeleteDelete`] of two plans,
 /// and `merge_domains` an optional plan. The caller runs the plans with `ex`, which must be the
 /// scope of `view`. Each plan gives rows of the schema that its method's doc names.
+///
+/// An engine can delegate `read_append` and `read_delete` to [`FileLevelChecks`], and write
+/// only its own `delete_delete`. [`resolve`] trusts the rows that the engine leaves out of
+/// `read_append` and `read_delete`. Kernel can't check those rows without the data.
+///
+/// [`resolve`]: crate::transaction::ConflictedTransaction::resolve
+/// [`FileLevelChecks`]: crate::transaction::occ::FileLevelChecks
 pub trait ConflictChecks {
     /// Returns the winner adds that T should have read, as rows of
     /// [`CONFLICT_VIOLATIONS_SCHEMA`]. `FileLevelChecks` counts a deletion-vector update as an add

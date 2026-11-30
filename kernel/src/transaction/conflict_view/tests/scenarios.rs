@@ -32,6 +32,8 @@ use crate::transaction::occ::{
 use crate::transaction::{ConflictChecks, DeleteDelete, FILE_ID_SCHEMA};
 use crate::unit_test_utils::{assert_result_error_with_message, metadata_action};
 
+mod resolve;
+
 /// The version of the first winner's conflict. T reads version 2.
 const CONFLICT_VERSION: Version = 3;
 

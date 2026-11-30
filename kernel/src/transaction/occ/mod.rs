@@ -455,7 +455,7 @@ fn winner_versions(winners: &[WinningCommit]) -> Vec<Version> {
     Vec::from_iter(winners.iter().map(|winner| winner.version))
 }
 
-fn visit_batches<V: RowVisitor + Default>(result: PlanResult) -> KernelResult<V> {
+pub(crate) fn visit_batches<V: RowVisitor + Default>(result: PlanResult) -> KernelResult<V> {
     let mut visitor = V::default();
     for batch in result.into_data()? {
         visitor.visit_rows_of(batch?.as_ref())?;

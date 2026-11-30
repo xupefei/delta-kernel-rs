@@ -8,6 +8,7 @@
 //! For `ReadScope::Nothing`, `read_append` selects no version and `read_delete` has no read files.
 //! `delete_delete` still runs, as a backstop for inconsistent facts.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use strum::{EnumString, IntoStaticStr};
@@ -172,14 +173,24 @@ pub(super) fn select_read_append_versions(
 }
 
 /// Returns the earliest violation of the file-level plan, in (version, [`OccCheck`]) order.
+///
+/// A violation at a version that is not a winner fails, because the conflict would have no
+/// operation. Only the checks of a `ConflictChecks` can report such a version.
 pub(super) fn first_occ_conflict(
     result: PlanResult,
     winners: &[WinnerFacts],
 ) -> KernelResult<Option<Conflict>> {
-    let first = visit_batches::<OccViolationVisitor>(result)?
-        .0
-        .into_iter()
-        .min();
+    let violations = visit_batches::<OccViolationVisitor>(result)?.0;
+    let winner_versions: HashSet<Version> = winners.iter().map(|winner| winner.version).collect();
+    for (version, check) in &violations {
+        if !winner_versions.contains(version) {
+            let name: &'static str = (*check).into();
+            return Err(KernelError::invalid_transaction_state(format!(
+                "ConflictChecks::{name} reports version {version}, which is not a winning commit"
+            )));
+        }
+    }
+    let first = violations.into_iter().min();
     Ok(first.map(|(version, check)| Conflict::from_occ_check(winners, version, check)))
 }
 

@@ -33,7 +33,8 @@ use crate::transaction::{
     UpdateTableOperation,
 };
 use crate::{
-    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result, Version,
+    Engine, Error, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result,
+    Version,
 };
 
 /// Table-specific statistics schema used by the staged-action fixtures.
@@ -707,6 +708,19 @@ impl Committer for ConflictCommitter {
         _publish_metadata: PublishMetadata,
     ) -> KernelResult<()> {
         Ok(())
+    }
+}
+
+/// Asserts that `result` is an error that `is_kind` accepts, and whose message contains `message`.
+pub(in crate::transaction) fn assert_error_containing<T>(
+    result: Result<T>,
+    is_kind: impl Fn(&Error) -> bool,
+    message: &str,
+) -> Result<()> {
+    match result {
+        Err(error) if is_kind(&error) && error.to_string().contains(message) => Ok(()),
+        Err(error) => Err(KernelError::generic(format!("Unexpected error: {error}")).into()),
+        Ok(_) => Err(KernelError::generic("Expected an error").into()),
     }
 }
 

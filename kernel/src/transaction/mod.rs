@@ -62,7 +62,8 @@ mod exec_mode;
 mod file_actions;
 mod imperative;
 #[cfg(feature = "declarative-plans")]
-// Remove when a caller outside tests uses conflict detection.
+// `detect_conflicts` has no caller outside tests. The `occ` tests use it
+// as the base conflict check.
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod occ;
 mod operation;
