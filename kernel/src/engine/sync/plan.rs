@@ -279,6 +279,9 @@ impl SyncPlanExecutor {
             Operator::LoadDeletionVectors(load) => {
                 self.eval_load_deletion_vectors(&load, &results[inputs[0]])
             }
+            Operator::WriteDeletionVectors(_) => Err(KernelError::unsupported(
+                "SyncPlanExecutor WriteDeletionVectors",
+            )),
             Operator::WriteJson(write) => {
                 self.eval_write_json(&write, inputs.iter().flat_map(|&i| results[i].iter()))
             }

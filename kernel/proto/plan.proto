@@ -184,6 +184,19 @@ message LoadDeletionVectorsNode {
   delta.kernel.schema.StructType schema = 4;
 }
 
+message WriteDeletionVectorsNode {
+  // Hierarchical base URL ending in `/`. New DV files go under it.
+  string table_root = 1;
+  // Length of the random directory prefix of each new DV file. 0 means no prefix.
+  uint64 random_prefix_length = 2;
+  // Non-nullable BINARY input column with each row's `bitmapData`. May be nested under
+  // non-nullable structs.
+  delta.kernel.expressions.ColumnName bitmap_column = 3;
+  // Name of the new top-level column that holds each row's new descriptor.
+  string output = 4;
+  delta.kernel.schema.StructType schema = 5;
+}
+
 // ============================================================================
 // Operator
 // ============================================================================
@@ -207,6 +220,7 @@ message Operator {
     // Sinks (write nodes)
     WriteJsonNode write_json = 11;
     WriteParquetNode write_parquet = 13;
+    WriteDeletionVectorsNode write_deletion_vectors = 15;
   }
 }
 

@@ -20,8 +20,8 @@ use crate::expressions::{
 };
 use crate::plans::ir::nodes::{
     Agg, Aggregate, DynamicScan, FileType, Filter, LoadDeletionVectors, Operator, PrefixSum,
-    Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson,
-    WriteParquet,
+    Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteDeletionVectors,
+    WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -157,6 +157,7 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::Aggregate(n) => Op::Aggregate(n.into()),
             Operator::PrefixSum(n) => Op::PrefixSum(n.into()),
             Operator::LoadDeletionVectors(n) => Op::LoadDeletionVectors(n.into()),
+            Operator::WriteDeletionVectors(n) => Op::WriteDeletionVectors(n.into()),
             Operator::WriteJson(n) => Op::WriteJson(n.into()),
             Operator::WriteParquet(n) => Op::WriteParquet(n.into()),
             Operator::SemiJoin(n) => Op::SemiJoin(n.into()),
@@ -358,6 +359,19 @@ impl From<&LoadDeletionVectors> for proto_plan::LoadDeletionVectorsNode {
         proto_plan::LoadDeletionVectorsNode {
             table_root: node.table_root.to_string(),
             dv_column: Some((&node.dv_column).into()),
+            output: node.output.clone(),
+            schema: Some(node.schema.as_ref().into()),
+        }
+    }
+}
+
+impl From<&WriteDeletionVectors> for proto_plan::WriteDeletionVectorsNode {
+    fn from(node: &WriteDeletionVectors) -> Self {
+        proto_plan::WriteDeletionVectorsNode {
+            table_root: node.table_root.to_string(),
+            // A non-zero length never encodes as 0, so 0 marks the absent prefix.
+            random_prefix_length: node.random_prefix_length.map_or(0, |len| len.get() as u64),
+            bitmap_column: Some((&node.bitmap_column).into()),
             output: node.output.clone(),
             schema: Some(node.schema.as_ref().into()),
         }
@@ -1135,6 +1149,7 @@ impl TryFrom<proto_schema::MetadataValue> for MetadataValue {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZero;
     use std::sync::Arc;
 
     use bytes::Bytes;
@@ -1158,7 +1173,7 @@ mod tests {
     use crate::plans::ir::nodes::{
         Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, LoadDeletionVectors,
         Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin,
-        StatsAgg, UnionAll, Values, WriteJson, WriteParquet,
+        StatsAgg, UnionAll, Values, WriteDeletionVectors, WriteJson, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::{
@@ -1524,6 +1539,16 @@ mod tests {
         }),
         "load_deletion_vectors"
     )]
+    #[case(
+        Operator::WriteDeletionVectors(WriteDeletionVectors {
+            table_root: Url::parse("memory:///").unwrap(),
+            random_prefix_length: None,
+            bitmap_column: column_name!("bitmap"),
+            output: "dv".to_string(),
+            schema: sample_schema(),
+        }),
+        "write_deletion_vectors"
+    )]
     #[case(Operator::UnionAll(UnionAll), "union_all")]
     #[case(Operator::WriteJson(WriteJson {
         file_path: Url::parse("memory:///out.json").unwrap(), overwrite: false,
@@ -1546,6 +1571,7 @@ mod tests {
             Op::SemiJoin(_) => "semi_join",
             Op::PrefixSum(_) => "prefix_sum",
             Op::LoadDeletionVectors(_) => "load_deletion_vectors",
+            Op::WriteDeletionVectors(_) => "write_deletion_vectors",
             Op::UnionAll(_) => "union_all",
             Op::WriteJson(_) => "write_json",
             Op::WriteParquet(_) => "write_parquet",
@@ -1832,6 +1858,28 @@ mod tests {
         assert_eq!(proto.table_root, "memory:///table/");
         assert_eq!(proto.dv_column.expect("dv column").path, ["metadata", "dv"]);
         assert_eq!(proto.output, "bitmap");
+        assert!(proto.schema.is_some());
+    }
+
+    #[rstest]
+    #[case::no_prefix(None, 0)]
+    #[case::prefix(NonZero::new(2), 2)]
+    fn from_write_deletion_vectors(#[case] prefix: Option<NonZero<usize>>, #[case] expected: u64) {
+        let node = WriteDeletionVectors {
+            table_root: Url::parse("memory:///table/").unwrap(),
+            random_prefix_length: prefix,
+            bitmap_column: column_name!("metadata.bitmap"),
+            output: "dv".to_string(),
+            schema: sample_schema(),
+        };
+        let proto = proto_plan::WriteDeletionVectorsNode::from(&node);
+        assert_eq!(proto.table_root, "memory:///table/");
+        assert_eq!(proto.random_prefix_length, expected);
+        assert_eq!(
+            proto.bitmap_column.expect("bitmap column").path,
+            ["metadata", "bitmap"]
+        );
+        assert_eq!(proto.output, "dv");
         assert!(proto.schema.is_some());
     }
 

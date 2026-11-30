@@ -37,6 +37,7 @@
 //! ```
 
 use std::collections::HashMap;
+use std::num::NonZero;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
@@ -45,7 +46,7 @@ use url::Url;
 use super::ir::nodes::{
     Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter,
     LoadDeletionVectors, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
-    ScanParquet, SemiJoin, UnionAll, Values, WriteJson, WriteParquet,
+    ScanParquet, SemiJoin, UnionAll, Values, WriteDeletionVectors, WriteJson, WriteParquet,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData};
@@ -636,6 +637,33 @@ impl PlanBuilder {
         let load = LoadDeletionVectors::try_new(self.schema(), table_root, dv_column, output)?;
         let schema = Arc::clone(&load.schema);
         Ok(self.unary_op_or_absent(schema, load))
+    }
+
+    /// Write the `bitmapData` of each row in `bitmap_column` to new deletion vector files, and
+    /// append each row's new descriptor as a top-level column named `output`. See
+    /// [`WriteDeletionVectors`].
+    ///
+    /// Over an absent input the result stays absent (with the write output schema).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as [`WriteDeletionVectors::try_new`].
+    pub fn write_deletion_vectors(
+        self,
+        table_root: Url,
+        random_prefix_length: Option<NonZero<usize>>,
+        bitmap_column: impl Into<ColumnName>,
+        output: impl Into<String>,
+    ) -> KernelResult<Self> {
+        let write = WriteDeletionVectors::try_new(
+            self.schema(),
+            table_root,
+            random_prefix_length,
+            bitmap_column,
+            output,
+        )?;
+        let schema = Arc::clone(&write.schema);
+        Ok(self.unary_op_or_absent(schema, write))
     }
 
     /// Semi join: emit the `self` (probe) rows that have a match in `build` on the join keys.
@@ -1276,6 +1304,9 @@ mod tests {
     #[case::prefix_sum(absent_over(x_schema()).prefix_sum(column_name!("x"), "offset"))]
     #[case::load_deletion_vectors(absent_over(dv_schema())
     .load_deletion_vectors(Url::parse("memory:///").unwrap(), column_name!("dv"), "bitmap"))]
+    #[case::write_deletion_vectors(
+        absent_over(schema_ref! { not_null "bitmap": BINARY }).write_deletion_vectors(
+            Url::parse("memory:///").unwrap(), None, column_name!("bitmap"), "dv"))]
     #[case::semi_join_absent_build(
         vals(id_schema()).semi_join(absent_src(), [column_name!("id")], [column_name!("id")]))]
     #[case::semi_join_absent_probe(
