@@ -9,10 +9,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use bytes::Bytes;
 use itertools::Itertools;
+use roaring::RoaringTreemap;
+use url::Url;
 
 use super::aggs::eval_aggregate;
 use super::json::try_create_from_json;
@@ -20,33 +22,40 @@ use super::parquet::{parquet_footer, try_create_from_parquet};
 use super::prefix_sum::eval_prefix_sum;
 use super::storage::SyncStorageHandler;
 use super::{put_bytes, read_files_arrow};
+use crate::actions::deletion_vector::{
+    DeletionVectorDescriptor, check_bitmap_positions, encode_bitmap_data,
+};
+use crate::actions::visitors::visit_deletion_vector_at;
 use crate::arrow::array::{
-    Array, ArrayRef, BooleanArray, Int64Array, ListArray, RecordBatch, StringArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, Int64Array, ListArray, RecordBatch, StringArray,
 };
 use crate::arrow::compute::filter_record_batch;
-use crate::arrow::datatypes::Schema as ArrowSchema;
+use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use crate::arrow::row::{OwnedRow, RowConverter, SortField};
 use crate::engine::arrow_conversion::{TryFromArrow as _, TryIntoArrow as _};
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
-use crate::engine::arrow_expression::evaluate_expression::extract_column_ref;
+use crate::engine::arrow_expression::evaluate_expression::{
+    check_binary_total_len, extract_column_ref,
+};
 use crate::engine::arrow_expression::{ArrowEvaluationHandler, extract_column};
 use crate::engine::arrow_utils::{
     coerce_columns_to_schema, fix_record_batch_nested_null_masks, to_json_bytes, to_parquet_bytes,
     validate_file_values_for_write,
 };
 use crate::engine::data_file_writer_options;
+use crate::engine_data::{EngineData, GetData, RowVisitor, TypedGetData as _};
 use crate::expressions::{ArrayData, ColumnName, PredicateRef, Scalar};
 use crate::object_store::DynObjectStore;
 use crate::plans::ir::nodes::{
-    DynamicScan, FILE_META_SCHEMA, FileType, Operator, Project, RelationId, RelationRef, ScanFile,
-    ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    DynamicScan, FILE_META_SCHEMA, FileType, LoadDeletionVectors, Operator, Project, RelationId,
+    RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult, ScopedPlanExecutor};
-use crate::schema::{ArrayType, DataType, SchemaRef, StructType};
+use crate::schema::{ArrayType, ColumnNamesAndTypes, DataType, SchemaRef, StructType, ToSchema};
 use crate::{
     EvaluationHandler as _, FileMeta, FilteredEngineData, KernelError, KernelResult,
-    KernelResultIterator, StorageHandler as _,
+    KernelResultIterator, StorageHandler,
 };
 
 /// A synchronous, test-only [`PlanExecutor`].
@@ -267,9 +276,9 @@ impl SyncPlanExecutor {
             }
             Operator::Aggregate(aggregate) => eval_aggregate(&aggregate, &results[inputs[0]]),
             Operator::PrefixSum(prefix_sum) => eval_prefix_sum(&prefix_sum, &results[inputs[0]]),
-            Operator::LoadDeletionVectors(_) => Err(KernelError::unsupported(
-                "SyncPlanExecutor LoadDeletionVectors",
-            )),
+            Operator::LoadDeletionVectors(load) => {
+                self.eval_load_deletion_vectors(&load, &results[inputs[0]])
+            }
             Operator::WriteJson(write) => {
                 self.eval_write_json(&write, inputs.iter().flat_map(|&i| results[i].iter()))
             }
@@ -452,6 +461,44 @@ impl SyncPlanExecutor {
         )
     }
 
+    /// Appends the deletion vector of each input row as a BINARY `bitmapData` column.
+    ///
+    /// Input columns pass through unchanged, as `eval_filter` does. The descriptor columns keep
+    /// the input's Arrow types, which can differ from the kernel schema in string layout or in the
+    /// nullability of descriptor fields. See [`validate_input_batch`].
+    fn eval_load_deletion_vectors(
+        &self,
+        load: &LoadDeletionVectors,
+        input: &[RecordBatch],
+    ) -> KernelResult<Vec<RecordBatch>> {
+        let input_schema = load.input_schema()?;
+        load.validate_input(&input_schema)?;
+        let arrow_input_schema: ArrowSchema = input_schema.as_ref().try_into_arrow()?;
+        let storage: Arc<dyn StorageHandler> = self.storage.clone();
+        input
+            .iter()
+            .map(|batch| {
+                validate_input_batch(batch, &arrow_input_schema, Some(&load.dv_column))?;
+                let mut encoded = Vec::with_capacity(batch.num_rows());
+                for descriptor in dv_descriptors(batch, &load.dv_column)? {
+                    let bitmap = match &descriptor {
+                        Some(descriptor) => {
+                            read_checked_dv(descriptor, &storage, &load.table_root)?
+                        }
+                        None => RoaringTreemap::new(),
+                    };
+                    encoded.push(encode_bitmap_data(&bitmap)?);
+                }
+                check_binary_total_len("LoadDeletionVectors", encoded.iter().map(Vec::len))?;
+                append_column(
+                    batch,
+                    Field::new(&load.output, ArrowDataType::Binary, false),
+                    Arc::new(BinaryArray::from_iter_values(encoded)),
+                )
+            })
+            .collect()
+    }
+
     fn eval_relation_source(
         &self,
         relation_ref: &RelationRef,
@@ -625,6 +672,216 @@ impl<'a> NestedColumn<'a> {
     }
 }
 
+/// Leaf names and types of a deletion vector descriptor, in the order that
+/// `visit_deletion_vector_at` reads them.
+static DV_LEAVES: LazyLock<ColumnNamesAndTypes> =
+    LazyLock::new(|| DeletionVectorDescriptor::to_schema().leaves(None::<&str>));
+
+/// Decodes the deletion vector descriptor of each row in `dv_column`. A row yields `None` when
+/// the column or one of its ancestors is NULL, or when every descriptor field is NULL.
+fn dv_descriptors(
+    batch: &RecordBatch,
+    dv_column: &ColumnName,
+) -> KernelResult<Vec<Option<DeletionVectorDescriptor>>> {
+    let dv = NestedColumn::try_new(batch, dv_column)?;
+    let leaf_columns: Vec<ColumnName> = DV_LEAVES
+        .as_ref()
+        .0
+        .iter()
+        .map(|leaf| dv_column.join(leaf))
+        .collect();
+    let mut visitor = DvDescriptorVisitor {
+        present: (0..batch.num_rows())
+            .map(|row| dv.is_present(row))
+            .collect(),
+        descriptors: Vec::with_capacity(batch.num_rows()),
+    };
+    ArrowEngineData::new(batch.clone()).visit_rows(&leaf_columns, &mut visitor)?;
+    Ok(visitor.descriptors)
+}
+
+/// Checks that `batch` has the Arrow form of `expected`, the Arrow schema of a node's input: the
+/// same top-level names, nullability and types, in the same order.
+///
+/// Nested struct fields match by name, type and nullability, except the children of `dv_column`.
+/// A stored descriptor can hold NULL in a field that its kernel schema marks NOT NULL. STRING and
+/// BINARY accept any Arrow layout of their kind, such as `Utf8View` for `Utf8`.
+fn validate_input_batch(
+    batch: &RecordBatch,
+    expected: &ArrowSchema,
+    dv_column: Option<&ColumnName>,
+) -> KernelResult<()> {
+    let actual = batch.schema();
+    let matches =
+        actual.fields().len() == expected.fields().len()
+            && actual.fields().iter().zip(expected.fields()).all(
+                |(actual_field, expected_field)| {
+                    actual_field.name() == expected_field.name()
+                        && actual_field.is_nullable() == expected_field.is_nullable()
+                        && arrow_layout_matches(
+                            expected_field.data_type(),
+                            actual_field.data_type(),
+                            &ColumnName::new([expected_field.name()]),
+                            dv_column,
+                        )
+                },
+            );
+    if !matches {
+        return Err(KernelError::schema(
+            "Input batch schema does not match the node's input schema",
+        ));
+    }
+    Ok(())
+}
+
+/// Returns whether `actual` has the layout of `expected`, the type of the column at `path`.
+/// Struct fields match by name and type, and by nullability unless the struct is `dv_column`.
+/// Other types must be equal, except for the string and binary layouts.
+fn arrow_layout_matches(
+    expected: &ArrowDataType,
+    actual: &ArrowDataType,
+    path: &ColumnName,
+    dv_column: Option<&ColumnName>,
+) -> bool {
+    match (expected, actual) {
+        (
+            ArrowDataType::Utf8,
+            ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View,
+        )
+        | (
+            ArrowDataType::Binary,
+            ArrowDataType::Binary | ArrowDataType::LargeBinary | ArrowDataType::BinaryView,
+        ) => true,
+        (ArrowDataType::Struct(expected), ArrowDataType::Struct(actual)) => {
+            let is_dv_column = dv_column == Some(path);
+            expected.len() == actual.len()
+                && expected.iter().zip(actual.iter()).all(|(e, a)| {
+                    let child_path = path.join(&ColumnName::new([e.name()]));
+                    e.name() == a.name()
+                        && (is_dv_column || e.is_nullable() == a.is_nullable())
+                        && arrow_layout_matches(
+                            e.data_type(),
+                            a.data_type(),
+                            &child_path,
+                            dv_column,
+                        )
+                })
+        }
+        _ => expected == actual,
+    }
+}
+
+/// Collects the descriptor of each row. `present` holds the rows whose DV column and ancestors
+/// are non-NULL. Other rows have no DV, whatever their descriptor fields hold.
+struct DvDescriptorVisitor {
+    present: Vec<bool>,
+    descriptors: Vec<Option<DeletionVectorDescriptor>>,
+}
+
+impl RowVisitor for DvDescriptorVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        DV_LEAVES.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            let descriptor = if self.present[row] {
+                visit_descriptor_at(row, getters)?
+            } else {
+                None
+            };
+            self.descriptors.push(descriptor);
+        }
+        Ok(())
+    }
+}
+
+/// Decodes the descriptor at `row`, whose DV column and ancestors are non-NULL.
+///
+/// A NULL `storageType` means no DV when every other field is also NULL. Otherwise the load
+/// fails: a NULL `storageType` with another field set, or a NULL required field.
+fn visit_descriptor_at<'a>(
+    row: usize,
+    getters: &[&'a dyn GetData<'a>],
+) -> KernelResult<Option<DeletionVectorDescriptor>> {
+    let storage_type: Option<String> = getters[0].get_opt(row, "storageType")?;
+    let path_or_inline_dv: Option<String> = getters[1].get_opt(row, "pathOrInlineDv")?;
+    let offset: Option<i32> = getters[2].get_opt(row, "offset")?;
+    let size_in_bytes: Option<i32> = getters[3].get_opt(row, "sizeInBytes")?;
+    let cardinality: Option<i64> = getters[4].get_opt(row, "cardinality")?;
+
+    if storage_type.is_none() {
+        let set_fields = flagged_names(&[
+            ("pathOrInlineDv", path_or_inline_dv.is_some()),
+            ("offset", offset.is_some()),
+            ("sizeInBytes", size_in_bytes.is_some()),
+            ("cardinality", cardinality.is_some()),
+        ]);
+        if set_fields.is_empty() {
+            return Ok(None);
+        }
+        return Err(KernelError::deletion_vector(format!(
+            "deletion vector descriptor has a NULL storageType but sets: {set_fields}"
+        )));
+    }
+
+    let null_fields = flagged_names(&[
+        ("pathOrInlineDv", path_or_inline_dv.is_none()),
+        ("sizeInBytes", size_in_bytes.is_none()),
+        ("cardinality", cardinality.is_none()),
+    ]);
+    if !null_fields.is_empty() {
+        return Err(KernelError::deletion_vector(format!(
+            "deletion vector descriptor has a NULL required field: {null_fields}"
+        )));
+    }
+    visit_deletion_vector_at(row, getters)
+}
+
+/// Joins the names whose flag is set, in order, with ", ".
+fn flagged_names(flags: &[(&str, bool)]) -> String {
+    flags
+        .iter()
+        .filter_map(|(name, flag)| flag.then_some(*name))
+        .join(", ")
+}
+
+/// Returns `batch` with `column` appended under `field`. The output keeps the input's schema
+/// metadata.
+fn append_column(batch: &RecordBatch, field: Field, column: ArrayRef) -> KernelResult<RecordBatch> {
+    let input_schema = batch.schema();
+    let mut fields = input_schema.fields().to_vec();
+    fields.push(Arc::new(field));
+    let output_schema = ArrowSchema::new_with_metadata(fields, input_schema.metadata().clone());
+    let mut columns = batch.columns().to_vec();
+    columns.push(column);
+    Ok(RecordBatch::try_new(Arc::new(output_schema), columns)?)
+}
+
+/// Reads the inline `descriptor` and checks that its bitmap holds as many rows as the
+/// descriptor's `cardinality` and that no position is above `i64::MAX`.
+fn read_checked_dv(
+    descriptor: &DeletionVectorDescriptor,
+    storage: &Arc<dyn StorageHandler>,
+    table_root: &Url,
+) -> KernelResult<RoaringTreemap> {
+    if descriptor.absolute_path(table_root)?.is_some() {
+        return Err(KernelError::unsupported(
+            "SyncPlanExecutor LoadDeletionVectors with file deletion vectors",
+        ));
+    }
+    let bitmap = descriptor.read(storage.clone(), table_root)?;
+    check_bitmap_positions(&bitmap)?;
+    if i64::try_from(bitmap.len()).ok() != Some(descriptor.cardinality) {
+        return Err(KernelError::deletion_vector(format!(
+            "deletion vector holds {} rows, but its descriptor records cardinality {}",
+            bitmap.len(),
+            descriptor.cardinality
+        )));
+    }
+    Ok(bitmap)
+}
+
 fn eval_project(project: Project, input: &[RecordBatch]) -> KernelResult<Vec<RecordBatch>> {
     let Some(first_batch) = input.first() else {
         return Ok(vec![]);
@@ -789,10 +1046,13 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::actions::deletion_vector::DeletionVectorDescriptor;
-    use crate::arrow::array::{AsArray, StructArray};
+    use crate::actions::deletion_vector::{
+        DeletionVectorDescriptor, DeletionVectorStorageType, parse_bitmap_data,
+    };
+    use crate::arrow::array::{AsArray, Int32Array, StructArray};
     use crate::arrow::buffer::{BooleanBuffer, NullBuffer};
-    use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Int64Type};
+    use crate::arrow::compute::cast;
+    use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Fields, Int64Type};
     use crate::engine::arrow_utils::parse_json_impl;
     #[cfg(feature = "arrow-60")]
     use crate::engine::file_groups;
@@ -804,7 +1064,8 @@ mod tests {
     use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use crate::plans::ir::nodes::{Agg, StatsAgg};
     use crate::plans::{PlanBuilder, file_meta_from_batches};
-    use crate::schema::{MapType, MetadataValue, StructField, ToSchema as _, schema, schema_ref};
+    use crate::schema::{MapType, MetadataValue, StructField, schema, schema_ref};
+    use crate::unit_test_utils::assert_result_error_with_message;
 
     fn write_plan(
         inputs: impl IntoIterator<Item = PlanBuilder>,
@@ -1999,5 +2260,482 @@ mod tests {
             dynamic_scan_files(&dynamic_scan, &[input]).unwrap().len(),
             1
         );
+    }
+
+    /// Returns an inline (`i`) descriptor whose payload holds the bitmap of `rows`.
+    fn inline_dv(rows: &[u64], cardinality: i64) -> DeletionVectorDescriptor {
+        let payload = encode_bitmap_data(&RoaringTreemap::from_iter(rows.iter().copied())).unwrap();
+        DeletionVectorDescriptor::try_new(
+            DeletionVectorStorageType::Inline,
+            z85::encode(&payload),
+            None,
+            payload.len() as i32,
+            cardinality,
+        )
+        .unwrap()
+    }
+
+    /// Runs a [`LoadDeletionVectors`] plan over one row per descriptor and returns each row's
+    /// bitmap.
+    fn load_bitmaps(
+        table_root: &Url,
+        descriptors: Vec<Scalar>,
+    ) -> KernelResult<Vec<RoaringTreemap>> {
+        let schema = schema_ref! { nullable "dv": (DeletionVectorDescriptor::to_schema()) };
+        let rows = descriptors.into_iter().map(|dv| vec![dv]).collect();
+        load_bitmaps_from_rows(table_root, schema, column_name!("dv"), rows)
+    }
+
+    /// Runs `plan` and checks that each output batch matches the plan's schema.
+    fn run_plan_checked(plan: Plan) -> KernelResult<Vec<RecordBatch>> {
+        let expected: ArrowSchema = plan.schema.as_ref().try_into_arrow()?;
+        let batches: Vec<RecordBatch> = SyncPlanExecutor::default()
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data?.try_into_record_batch())
+            .collect::<KernelResult<_>>()?;
+        for batch in &batches {
+            assert_eq!(batch.schema().as_ref(), &expected);
+        }
+        Ok(batches)
+    }
+
+    /// Runs a [`LoadDeletionVectors`] plan over `rows` of `schema` and returns the bitmap of each
+    /// row. Also checks that the output batches match the node's schema.
+    fn load_bitmaps_from_rows(
+        table_root: &Url,
+        schema: SchemaRef,
+        dv_column: ColumnName,
+        rows: Vec<Vec<Scalar>>,
+    ) -> KernelResult<Vec<RoaringTreemap>> {
+        let plan = PlanBuilder::values(schema, rows)?
+            .load_deletion_vectors(table_root.clone(), dv_column, "bitmap")?
+            .build()?;
+        Ok(bitmaps_of(&run_plan_checked(plan)?))
+    }
+
+    /// Parses the `bitmap` column of `batches`, one bitmap per row.
+    fn bitmaps_of(batches: &[RecordBatch]) -> Vec<RoaringTreemap> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let bitmaps = batch.column_by_name("bitmap").unwrap().as_binary::<i32>();
+                (0..bitmaps.len())
+                    .map(|row| parse_bitmap_data(bitmaps.value(row)).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn load_deletion_vectors_null_descriptor_yields_empty_bitmap() -> KernelResult<()> {
+        let root = Url::parse("memory:///").unwrap();
+        let bitmaps = load_bitmaps(
+            &root,
+            vec![null_dv(), Scalar::from(inline_dv(&[3, 4, 7], 3))],
+        )?;
+        assert_eq!(
+            bitmaps,
+            vec![RoaringTreemap::new(), RoaringTreemap::from_iter([3, 4, 7])]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn load_deletion_vectors_null_ancestor_yields_empty_bitmap() -> KernelResult<()> {
+        let metadata_type = schema! { nullable "dv": (DeletionVectorDescriptor::to_schema()) };
+        let input_schema = schema_ref! { nullable "metadata": (metadata_type.clone()) };
+        // The child DV is present, so only the NULL ancestor hides it from the load.
+        let dv = Scalar::from(inline_dv(&[3, 4], 2)).to_array(1)?;
+        let metadata_arrow: ArrowSchema = (&metadata_type).try_into_arrow()?;
+        let metadata = StructArray::new(
+            metadata_arrow.fields().clone(),
+            vec![dv],
+            Some(NullBuffer::new(BooleanBuffer::from(vec![false]))),
+        );
+        let arrow_schema: ArrowSchema = input_schema.as_ref().try_into_arrow()?;
+        let input = RecordBatch::try_new(Arc::new(arrow_schema), vec![Arc::new(metadata)])?;
+        let load = LoadDeletionVectors::try_new(
+            &input_schema,
+            Url::parse("memory:///").unwrap(),
+            column_name!("metadata.dv"),
+            "bitmap",
+        )?;
+        let batches = SyncPlanExecutor::default().eval_load_deletion_vectors(&load, &[input])?;
+        assert_eq!(bitmaps_of(&batches), vec![RoaringTreemap::new()]);
+        Ok(())
+    }
+
+    /// The node output is built with `from_iter_values`, which panics past `i32::MAX` bytes. The
+    /// node runs this check first, so a batch above the limit fails with an error.
+    #[test]
+    fn load_deletion_vectors_binary_total_len_rejects_above_i32_max() {
+        let err =
+            check_binary_total_len("LoadDeletionVectors", [i32::MAX as usize, 1]).unwrap_err();
+        assert!(
+            matches!(err, KernelError::InvalidExpressionEvaluation(_)),
+            "{err}"
+        );
+        assert!(err.to_string().contains("LoadDeletionVectors"), "{err}");
+    }
+
+    /// Tests whether a [`KernelError`] has the expected variant.
+    type ErrorVariantCheck = fn(&KernelError) -> bool;
+
+    #[rstest]
+    #[case::cardinality_mismatch(
+        Scalar::from(inline_dv(&[3, 4, 7], 2)),
+        "records cardinality 2",
+        |err: &KernelError| matches!(err, KernelError::DeletionVector(_)),
+    )]
+    #[case::position_above_i64_max(
+        Scalar::from(inline_dv(&[1u64 << 63], 1)),
+        "is above i64::MAX",
+        |err: &KernelError| matches!(err, KernelError::DeletionVector(_)),
+    )]
+    #[case::unknown_storage_type(
+        dv_struct([
+            Scalar::from("x"),
+            Scalar::from("inline"),
+            Scalar::Null(DataType::INTEGER),
+            Scalar::from(1_i32),
+            Scalar::from(1_i64),
+        ]),
+        "Unsupported deletion vector format option: x",
+        |err: &KernelError| matches!(err, KernelError::InternalError(_)),
+    )]
+    fn load_deletion_vectors_rejects_invalid_descriptor(
+        #[case] dv: Scalar,
+        #[case] needle: &str,
+        #[case] is_expected_variant: ErrorVariantCheck,
+    ) {
+        let root = Url::parse("memory:///").unwrap();
+        let result = load_bitmaps(&root, vec![dv]);
+        let Err(err) = &result else {
+            panic!("expected an error, got {result:?}");
+        };
+        assert!(
+            is_expected_variant(err.without_backtrace()),
+            "unexpected error: {err}"
+        );
+        assert_result_error_with_message(result, needle);
+    }
+
+    /// Returns a non-NULL descriptor struct with `values` in the descriptor schema's order.
+    fn dv_struct(values: [Scalar; 5]) -> Scalar {
+        Scalar::Struct(
+            StructData::try_new(
+                DeletionVectorDescriptor::schema_ref().clone(),
+                values.to_vec(),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Returns the five descriptor fields in schema order, where `None` is a NULL.
+    fn dv_fields(
+        storage_type: Option<&str>,
+        path_or_inline_dv: Option<&str>,
+        offset: Option<i32>,
+        size_in_bytes: Option<i32>,
+        cardinality: Option<i64>,
+    ) -> [Scalar; 5] {
+        [
+            storage_type.map_or(Scalar::Null(DataType::STRING), Scalar::from),
+            path_or_inline_dv.map_or(Scalar::Null(DataType::STRING), Scalar::from),
+            offset.map_or(Scalar::Null(DataType::INTEGER), Scalar::from),
+            size_in_bytes.map_or(Scalar::Null(DataType::INTEGER), Scalar::from),
+            cardinality.map_or(Scalar::Null(DataType::LONG), Scalar::from),
+        ]
+    }
+
+    /// Loads the bitmap of one row whose descriptor fields are `fields`, in the descriptor
+    /// schema's order. The fields are nullable in the batch, so a NULL `storageType` reaches the
+    /// load. A [`dv_struct`] cannot hold one, because its schema marks `storageType` non-nullable.
+    fn load_bitmap_from_fields(fields: [Scalar; 5]) -> KernelResult<Vec<RoaringTreemap>> {
+        let kernel_schema: ArrowSchema =
+            (&DeletionVectorDescriptor::to_schema()).try_into_arrow()?;
+        let child_fields: Fields = kernel_schema
+            .fields()
+            .iter()
+            .map(|field| Field::new(field.name(), field.data_type().clone(), true))
+            .collect();
+        let children: Vec<ArrayRef> = fields.iter().map(|value| value.to_array(1)).try_collect()?;
+        load_bitmap_from_columns(child_fields, children)
+    }
+
+    /// Loads the bitmap of one row whose `dv` struct has the child `fields` and `columns`. Use it
+    /// to test the Arrow layout of a descriptor, which the schema-based helpers cannot express.
+    fn load_bitmap_from_columns(
+        fields: Fields,
+        columns: Vec<ArrayRef>,
+    ) -> KernelResult<Vec<RoaringTreemap>> {
+        let dv = StructArray::try_new(fields.clone(), columns, None)?;
+        let schema = ArrowSchema::new(vec![Field::new("dv", ArrowDataType::Struct(fields), true)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(dv)])?;
+        let input_schema = schema_ref! { nullable "dv": (DeletionVectorDescriptor::to_schema()) };
+        let load = LoadDeletionVectors::try_new(
+            &input_schema,
+            Url::parse("memory:///").unwrap(),
+            column_name!("dv"),
+            "bitmap",
+        )?;
+        let batches = SyncPlanExecutor::default().eval_load_deletion_vectors(&load, &[batch])?;
+        Ok(bitmaps_of(&batches))
+    }
+
+    #[test]
+    fn load_deletion_vectors_all_null_descriptor_fields_yield_empty_bitmap() -> KernelResult<()> {
+        let bitmaps = load_bitmap_from_fields(dv_fields(None, None, None, None, None))?;
+        assert_eq!(bitmaps, vec![RoaringTreemap::new()]);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::null_storage_type_with_path(
+        dv_fields(None, Some("inline"), None, None, None),
+        "NULL storageType but sets: pathOrInlineDv"
+    )]
+    #[case::null_storage_type_with_size(
+        dv_fields(None, None, None, Some(1), None),
+        "NULL storageType but sets: sizeInBytes"
+    )]
+    #[case::null_storage_type_with_offset(
+        dv_fields(None, None, Some(1), None, None),
+        "NULL storageType but sets: offset"
+    )]
+    #[case::null_storage_type_with_cardinality(
+        dv_fields(None, None, None, None, Some(1)),
+        "NULL storageType but sets: cardinality"
+    )]
+    #[case::null_path_with_storage_type(
+        dv_fields(Some("i"), None, None, Some(1), Some(1)),
+        "NULL required field: pathOrInlineDv"
+    )]
+    #[case::null_cardinality_with_storage_type(
+        dv_fields(Some("i"), Some("inline"), None, Some(1), None),
+        "NULL required field: cardinality"
+    )]
+    fn load_deletion_vectors_rejects_half_null_descriptor(
+        #[case] fields: [Scalar; 5],
+        #[case] needle: &str,
+    ) {
+        let result = load_bitmap_from_fields(fields);
+        let err = result.as_ref().unwrap_err();
+        assert!(
+            matches!(err.without_backtrace(), KernelError::DeletionVector(_)),
+            "expected DeletionVector error, got {err}"
+        );
+        assert_result_error_with_message(result, needle);
+    }
+
+    /// `DeletionVectorDescriptor::try_new` rejects an inline `offset`, but the scan reads one from
+    /// data. The load must read such a row the same way, as the inline bitmap.
+    #[test]
+    fn load_deletion_vectors_reads_inline_dv_with_offset() -> KernelResult<()> {
+        let inline = inline_dv(&[3, 4, 7], 3);
+        let bitmaps = load_bitmap_from_fields(dv_fields(
+            Some("i"),
+            Some(inline.path_or_inline_dv.as_str()),
+            Some(1),
+            Some(inline.size_in_bytes),
+            Some(inline.cardinality),
+        ))?;
+        assert_eq!(bitmaps, vec![RoaringTreemap::from_iter([3, 4, 7])]);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::utf8_view(ArrowDataType::Utf8View)]
+    #[case::large_utf8(ArrowDataType::LargeUtf8)]
+    fn load_deletion_vectors_reads_storage_type_in_string_layout(
+        #[case] layout: ArrowDataType,
+    ) -> KernelResult<()> {
+        let dv = inline_dv(&[3, 4, 7], 3);
+        let fields: Fields = vec![
+            Field::new("storageType", layout.clone(), true),
+            Field::new("pathOrInlineDv", ArrowDataType::Utf8, true),
+            Field::new("offset", ArrowDataType::Int32, true),
+            Field::new("sizeInBytes", ArrowDataType::Int32, true),
+            Field::new("cardinality", ArrowDataType::Int64, true),
+        ]
+        .into();
+        let columns: Vec<ArrayRef> = vec![
+            cast(&StringArray::from(vec![Some("i")]), &layout)?,
+            Arc::new(StringArray::from(vec![Some(dv.path_or_inline_dv.as_str())])),
+            Arc::new(Int32Array::new_null(1)),
+            Arc::new(Int32Array::from(vec![Some(dv.size_in_bytes)])),
+            Arc::new(Int64Array::from(vec![Some(dv.cardinality)])),
+        ];
+        let bitmaps = load_bitmap_from_columns(fields, columns)?;
+        assert_eq!(bitmaps, vec![RoaringTreemap::from_iter([3, 4, 7])]);
+        Ok(())
+    }
+
+    /// Returns a one-row batch whose only column is `name`, holding `dv`.
+    fn dv_column_batch(
+        name: &str,
+        dv: DeletionVectorDescriptor,
+        nullable: bool,
+    ) -> KernelResult<RecordBatch> {
+        let column = Scalar::from(dv).to_array(1)?;
+        let field = Field::new(name, column.data_type().clone(), nullable);
+        Ok(RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![column],
+        )?)
+    }
+
+    #[test]
+    fn load_deletion_vectors_struct_literal_rejects_root_without_trailing_slash() -> KernelResult<()>
+    {
+        let input_schema = schema_ref! { nullable "dv": (DeletionVectorDescriptor::to_schema()) };
+        let load = LoadDeletionVectors {
+            table_root: Url::parse("file:///data/t").unwrap(),
+            dv_column: column_name!("dv"),
+            output: "bitmap".to_string(),
+            schema: Arc::new(
+                input_schema.add([StructField::not_null("bitmap", DataType::BINARY)])?,
+            ),
+        };
+        // A relative DV under the root. A read would fail with a storage error, so the root
+        // error shows that the check runs before the read.
+        let dv = DeletionVectorDescriptor::try_new(
+            DeletionVectorStorageType::PersistedRelative,
+            "vBn[lx{q8@P<9BNH/isA",
+            Some(1),
+            36,
+            2,
+        )?;
+        let batch = dv_column_batch("dv", dv, true)?;
+        let result = SyncPlanExecutor::default().eval_load_deletion_vectors(&load, &[batch]);
+        assert_result_error_with_message(result, "must be hierarchical and end in `/`");
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::column_name_differs("other", true, true)]
+    #[case::nullable_batch_for_not_null_input("dv", false, true)]
+    fn load_deletion_vectors_rejects_input_batch_that_differs_from_node_schema(
+        #[case] batch_column: &str,
+        #[case] node_nullable: bool,
+        #[case] batch_nullable: bool,
+    ) -> KernelResult<()> {
+        let input_schema = if node_nullable {
+            schema_ref! { nullable "dv": (DeletionVectorDescriptor::to_schema()) }
+        } else {
+            schema_ref! { not_null "dv": (DeletionVectorDescriptor::to_schema()) }
+        };
+        let load = LoadDeletionVectors::try_new(
+            &input_schema,
+            Url::parse("memory:///").unwrap(),
+            column_name!("dv"),
+            "bitmap",
+        )?;
+        let batch = dv_column_batch(batch_column, inline_dv(&[3, 4, 7], 3), batch_nullable)?;
+        let err = SyncPlanExecutor::default()
+            .eval_load_deletion_vectors(&load, &[batch])
+            .expect_err("the load must reject a batch that differs from the node's input schema");
+        assert!(
+            matches!(err.without_backtrace(), KernelError::Schema(_)),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn load_deletion_vectors_struct_literal_rejects_nullable_nested_field_declared_not_null()
+    -> KernelResult<()> {
+        let input_schema = schema_ref! {
+            nullable "dv": (DeletionVectorDescriptor::to_schema()),
+            nullable "meta": { not_null "id": LONG }
+        };
+        let load = LoadDeletionVectors {
+            table_root: Url::parse("memory:///").unwrap(),
+            dv_column: column_name!("dv"),
+            output: "bitmap".to_string(),
+            schema: Arc::new(
+                input_schema.add([StructField::not_null("bitmap", DataType::BINARY)])?,
+            ),
+        };
+        let dv = Scalar::from(inline_dv(&[3, 4, 7], 3)).to_array(1)?;
+        let meta = Scalar::Struct(StructData::try_new(
+            Arc::new(StructType::try_new([StructField::nullable(
+                "id",
+                DataType::LONG,
+            )])?),
+            vec![Scalar::from(1i64)],
+        )?)
+        .to_array(1)?;
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("dv", dv.data_type().clone(), true),
+                Field::new("meta", meta.data_type().clone(), true),
+            ])),
+            vec![dv, meta],
+        )?;
+        let err = SyncPlanExecutor::default()
+            .eval_load_deletion_vectors(&load, &[batch])
+            .expect_err("the load must reject a nullable field that the node declares NOT NULL");
+        assert!(
+            matches!(err.without_backtrace(), KernelError::Schema(_)),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    /// The load re-encodes each bitmap, so the bytes after a stored bitmap never reach the output.
+    #[test]
+    fn load_deletion_vectors_reencodes_payload_with_trailing_bytes() -> KernelResult<()> {
+        let bitmap = RoaringTreemap::from_iter([3, 4, 7]);
+        let stored = [encode_bitmap_data(&bitmap)?, vec![0u8, 0]].concat();
+        let dv = DeletionVectorDescriptor::try_new(
+            DeletionVectorStorageType::Inline,
+            z85::encode(&stored),
+            None,
+            stored.len() as i32,
+            3,
+        )?;
+        let schema = schema_ref! { nullable "dv": (DeletionVectorDescriptor::to_schema()) };
+        let plan = PlanBuilder::values(schema, vec![vec![Scalar::from(dv)]])?
+            .load_deletion_vectors(
+                Url::parse("memory:///").unwrap(),
+                column_name!("dv"),
+                "bitmap",
+            )?
+            .build()?;
+        let batches = run_plan_checked(plan)?;
+        assert_eq!(bitmaps_of(&batches), vec![bitmap.clone()]);
+        let outputs: Vec<Vec<u8>> = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = batch.column_by_name("bitmap").unwrap().as_binary::<i32>();
+                column
+                    .iter()
+                    .flatten()
+                    .map(<[u8]>::to_vec)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(outputs, vec![encode_bitmap_data(&bitmap)?]);
+        Ok(())
+    }
+
+    #[test]
+    fn load_deletion_vectors_reads_nested_dv_under_present_ancestor() -> KernelResult<()> {
+        let metadata = schema! { nullable "dv": (DeletionVectorDescriptor::to_schema()) };
+        let input_schema = schema_ref! { nullable "metadata": (metadata.clone()) };
+        let metadata_row = Scalar::Struct(StructData::try_new(
+            Arc::new(metadata),
+            vec![Scalar::from(inline_dv(&[3, 4], 2))],
+        )?);
+        let bitmaps = load_bitmaps_from_rows(
+            &Url::parse("memory:///").unwrap(),
+            input_schema,
+            column_name!("metadata.dv"),
+            vec![vec![metadata_row]],
+        )?;
+        assert_eq!(bitmaps, vec![RoaringTreemap::from_iter([3, 4])]);
+        Ok(())
     }
 }

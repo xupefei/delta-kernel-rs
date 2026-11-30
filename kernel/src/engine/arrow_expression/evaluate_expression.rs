@@ -1031,7 +1031,7 @@ fn evaluate_bitmap_fold(
 
 /// Checks that the encoded bytes of one result fit in the `i32` offsets of an Arrow Binary array.
 /// The array builder panics past that limit, so the check runs first.
-fn check_binary_total_len(
+pub(crate) fn check_binary_total_len(
     op: impl Display,
     lengths: impl IntoIterator<Item = usize>,
 ) -> KernelResult<()> {

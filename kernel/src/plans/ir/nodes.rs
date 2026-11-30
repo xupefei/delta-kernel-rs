@@ -1389,6 +1389,13 @@ impl LoadDeletionVectors {
         }
         Ok(())
     }
+
+    /// Returns the input schema, which is [`Self::schema`] without its last field.
+    pub(crate) fn input_schema(&self) -> KernelResult<SchemaRef> {
+        let input_len = self.schema.num_fields().saturating_sub(1);
+        let fields = self.schema.fields().take(input_len).cloned();
+        Ok(Arc::new(StructType::try_new(fields)?))
+    }
 }
 
 /// Performs a semi join between two inputs, `inputs.len() == 2`, the child
