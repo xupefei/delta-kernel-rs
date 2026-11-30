@@ -5,20 +5,24 @@
 //! top of the winners. [`TxnFacts`] describes T, and the winner relations describe the winners.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use url::Url;
 
-use crate::action_reconciliation::file_metadata::PARTITION_VALUES_FIELD;
+use crate::action_reconciliation::file_metadata::{
+    PARTITION_VALUES_FIELD, PARTITION_VALUES_PARSED_FIELD, STATS_FIELD,
+};
 use crate::action_reconciliation::plan::VERSION;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::actions::{ADD_NAME, DomainMetadata, REMOVE_NAME};
+use crate::actions::{ADD_NAME, DomainMetadata, REMOVE_NAME, STATS_PARSED};
 use crate::expressions::{
     ArrayData, ColumnName, Expression, MapData, MapToStructOptions, Predicate, Scalar, StructData,
     UnaryExpressionOp, col, column_name, lit, null_lit,
 };
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
+use crate::scan::PhysicalPredicate;
+use crate::scan::data_skipping::parsed_stats_skipping_predicate;
 use crate::schema::{
     ArrayType, DataType, MapType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
 };
@@ -26,7 +30,9 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_properties::{ISOLATION_LEVEL, IsolationLevel};
 use crate::transaction::declarative::{DELETE_ROWS_CHANGE, DV_UPDATE_CHANGE, FILE_ID_NAME};
 use crate::transaction::exec_mode::StagedDataChanges;
-use crate::transaction::occ::{WinnerDomain, WinnerFacts, scan_winners_with_constants};
+use crate::transaction::occ::{
+    WinnerDomain, WinnerFacts, scan_winners, scan_winners_with_constants,
+};
 use crate::transaction::{ConflictedTransaction, Declarative, UpdateTable};
 use crate::{KernelError, KernelResult, PredicateRef, Version, version_as_i64};
 
@@ -425,8 +431,10 @@ pub static WINNER_FILE_CHANGES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 ///
 /// - A row that a winner deletes counts when T read its file. A file that a winner removes counts
 ///   the same way. After a whole-table read, every file counts.
-/// - A winner add counts as an insert, whatever T's read predicate. A row that a winner
-///   `dv_update` restores also counts as an insert.
+/// - A winner add counts as an insert when its file may match T's read predicate. A row that a
+///   winner `dv_update` restores also counts as an insert, under the same rule for its file. The
+///   view decides this by data skipping over the stats of that file's add. Without a predicate,
+///   or after a whole-table read, every file counts.
 /// - Inserts do not depend on T's read files.
 ///
 /// - `version`: the winner's version.
@@ -1021,6 +1029,32 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     }
 }
 
+/// The `add` actions of the winner commits, with their stats and partition values.
+static WINNER_ADDS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null (VERSION): LONG,
+    nullable (ADD_NAME): {
+        not_null "path": STRING,
+        not_null "dataChange": BOOLEAN,
+        nullable (STATS_FIELD): STRING,
+        not_null (PARTITION_VALUES_FIELD): { STRING => nullable STRING },
+    },
+};
+
+/// One row for each winner `add`, including the adds of `dv_update` pairs, with its stats and
+/// partition values. The rows are not filtered on `dataChange`.
+static WINNER_ADD_ROW_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null (VERSION): LONG,
+    not_null (FILE_ID_NAME): STRING,
+    nullable (STATS_FIELD): STRING,
+    not_null (PARTITION_VALUES_FIELD): { STRING => nullable STRING },
+};
+
+/// The version and `file_id` of a winner file change.
+static WINNER_FILE_KEY_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null (VERSION): LONG,
+    not_null (FILE_ID_NAME): STRING,
+};
+
 /// The rows that a winner `dv_update` restores, as one bitmap for each file.
 static RESTORED_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null (VERSION): LONG,
@@ -1031,11 +1065,13 @@ static RESTORED_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 const ROW_INDEX: &str = "row_index";
 const NEWLY_DELETED: &str = "newly_deleted";
 const RESTORED: &str = "restored";
+/// The column that the partition rewrite of a skipping predicate reads.
+const IS_ADD: &str = "is_add";
 
 impl ConflictedTransaction<UpdateTable, Declarative> {
     /// Builds the rows of [`ConflictView::winner_row_changes`]. T's read files bound the deletes
-    /// and the removes. Every winner add and every restored row is an insert. A whole-table read
-    /// bounds the deletes and the removes by no file.
+    /// and the removes. T's read predicate bounds the inserts, and neither depends on T's read
+    /// files. A whole-table read bounds the deletes and the removes by no file.
     fn winner_row_changes_plan(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<PlanBuilder> {
         let txn_facts = &self.conflict.txn_facts;
         // T ran no scan, so no winner can change a row that T read.
@@ -1052,6 +1088,7 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
         } else {
             Some(self.txn_read_files(ex)?)
         };
+        let may_match = self.winner_files_that_may_match()?;
         let deleted = changes_in_read_files(&full, "dv_update", read_files.as_ref())?
             .explode_bitmap(column_name!(NEWLY_DELETED), ROW_INDEX)?;
         let removed = changes_in_read_files(&full, "remove", read_files.as_ref())?;
@@ -1063,9 +1100,112 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
         PlanBuilder::union_all([
             project_row_changes(deleted, "delete", col!(ROW_INDEX))?,
             project_row_changes(removed, "delete", null_lit(DataType::LONG))?,
-            project_row_changes(adds, "insert", null_lit(DataType::LONG))?,
-            project_row_changes(restored, "insert", col!(ROW_INDEX))?,
+            project_row_changes(
+                keep_may_match(adds, may_match.as_ref())?,
+                "insert",
+                null_lit(DataType::LONG),
+            )?,
+            project_row_changes(
+                keep_may_match(restored, may_match.as_ref())?,
+                "insert",
+                col!(ROW_INDEX),
+            )?,
         ])
+    }
+
+    /// Returns the `(version, file_id)` of each winner add whose stats may match T's read
+    /// predicate, or `None` when every add may match. Every add may match when T read the whole
+    /// table, when T has no predicate, or when the predicate can't skip files.
+    ///
+    /// The stats come from a second scan of the winner commits, because the cached relation holds
+    /// no stats. The scan is part of the plan only when the predicate can skip files. The keys
+    /// include the adds of `dv_update` pairs, so a restore uses the stats of its file's add.
+    fn winner_files_that_may_match(&self) -> KernelResult<Option<PlanBuilder>> {
+        let txn_facts = &self.conflict.txn_facts;
+        let Some(predicate) = txn_facts
+            .read_predicate()
+            .filter(|_| !txn_facts.reads_whole_table())
+        else {
+            return Ok(None);
+        };
+        let config = &self.transaction.state.effective_table_config;
+        let physical = match PhysicalPredicate::try_new(
+            predicate,
+            &config.logical_schema(),
+            config.column_mapping_mode(),
+        )? {
+            PhysicalPredicate::StaticSkipAll => {
+                return empty_relation(WINNER_FILE_KEY_SCHEMA.clone()).map(Some);
+            }
+            PhysicalPredicate::None => return Ok(None),
+            PhysicalPredicate::Some(physical, _) => physical,
+        };
+
+        let refs: Vec<ColumnName> = physical.references().into_iter().cloned().collect();
+        let partition_schema = config.predicate_partition_schema(&refs);
+        let partition_columns: HashSet<ColumnName> = partition_schema
+            .iter()
+            .flat_map(|schema| schema.fields().map(|field| ColumnName::new([field.name()])))
+            .collect();
+        let stats_columns = config.physical_stats_columns_set(None);
+        let Some(skipping) =
+            parsed_stats_skipping_predicate(&physical, &partition_columns, &stats_columns)
+        else {
+            return Ok(None);
+        };
+        let stats_schema = config
+            .stats_schema_builder()
+            .with_requested_physical_columns(Some(refs.as_slice()))
+            .build()?;
+
+        let winner_adds =
+            scan_winners(self.conflict.winners.commits(), WINNER_ADDS_SCHEMA.clone())?
+                .filter(col!(ADD_NAME).is_not_null())?
+                .project(
+                    Expression::struct_from([
+                        col!(VERSION),
+                        col!(ADD_NAME, "path"),
+                        col!(ADD_NAME, STATS_FIELD),
+                        col!(ADD_NAME, PARTITION_VALUES_FIELD),
+                    ]),
+                    WINNER_ADD_ROW_SCHEMA.clone(),
+                )?;
+
+        // The partition rewrite guards its predicate with `is_add`. Every row here is an add.
+        let mut columns = vec![
+            col!(VERSION),
+            col!(FILE_ID_NAME),
+            Expression::parse_json(col!(STATS_FIELD), stats_schema.clone()),
+            lit(true),
+        ];
+        let mut fields = vec![
+            StructField::not_null(VERSION, DataType::LONG),
+            StructField::not_null(FILE_ID_NAME, DataType::STRING),
+            StructField::nullable(STATS_PARSED, stats_schema.as_ref().clone()),
+            StructField::not_null(IS_ADD, DataType::BOOLEAN),
+        ];
+        if let Some(partition) = &partition_schema {
+            // T's scan parses the partition values, so the view uses the same options.
+            columns.push(Expression::map_to_struct(
+                col!(PARTITION_VALUES_FIELD),
+                self.partition_value_options(),
+            ));
+            fields.push(StructField::nullable(
+                PARTITION_VALUES_PARSED_FIELD,
+                partition.as_ref().clone(),
+            ));
+        }
+        winner_adds
+            .project(
+                Expression::struct_from(columns),
+                Arc::new(StructType::try_new(fields)?),
+            )?
+            .filter(skipping)?
+            .project(
+                Expression::struct_from([col!(VERSION), col!(FILE_ID_NAME)]),
+                WINNER_FILE_KEY_SCHEMA.clone(),
+            )
+            .map(Some)
     }
 }
 
@@ -1079,6 +1219,18 @@ fn dv_update_restores(full: &RelationRef) -> KernelResult<PlanBuilder> {
             Expression::bitmap_and_not([col!(OLD_BITMAP), col!(NEW_BITMAP)]),
         ]),
         RESTORED_SCHEMA.clone(),
+    )
+}
+
+/// Keeps the rows of `plan` whose file is a key of `may_match`. `None` keeps every row.
+fn keep_may_match(plan: PlanBuilder, may_match: Option<&PlanBuilder>) -> KernelResult<PlanBuilder> {
+    let Some(files) = may_match else {
+        return Ok(plan);
+    };
+    plan.semi_join(
+        files.clone(),
+        [column_name!(VERSION), column_name!(FILE_ID_NAME)],
+        [column_name!(VERSION), column_name!(FILE_ID_NAME)],
     )
 }
 
@@ -3389,6 +3541,29 @@ mod tests {
         }})
     }
 
+    /// A winner `add` of `path` in the partition where the physical column `column` is `value`.
+    fn partitioned_add(path: &str, column: &str, value: &str) -> Value {
+        json!({"add": {
+            "path": path,
+            "partitionValues": {column: value},
+            "size": 1,
+            "modificationTime": 1,
+            "dataChange": true,
+        }})
+    }
+
+    /// The physical name of the logical column `name` of the table at `url`, in name mode.
+    fn physical_name(url: &Url, name: &str) -> Result<String> {
+        let engine = SyncEngine::new();
+        Ok(Snapshot::builder_for(url.clone())
+            .build(&engine)?
+            .schema()
+            .field(name)
+            .ok_or_else(|| KernelError::generic(format!("The table has no `{name}` column")))?
+            .physical_name(ColumnMappingMode::Name)
+            .to_string())
+    }
+
     #[rstest]
     #[case::no_reads(StagedReads::NoReads, Vec::new())]
     #[case::no_read_files(StagedReads::NoFiles, Vec::new())]
@@ -3482,6 +3657,52 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    fn add_inserts_only_where_its_stats_may_match_the_predicate(
+        #[values(None, Some("name"))] column_mapping: Option<&str>,
+    ) -> Result<()> {
+        let properties: Vec<_> = column_mapping
+            .map(|mode| ("delta.columnMapping.mode", mode))
+            .into_iter()
+            .collect();
+        let (url, _dir) = create_test_table(&properties)?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let id = physical_name(&url, "id")?;
+        let mut txn = declarative_append(&url, &engine)?;
+        stage_reads(
+            &mut txn,
+            &executor,
+            Some(id_equals(5)),
+            Some(&["f.parquet"]),
+            false,
+        )?;
+        // The predicate is `id = 5`. The stats of `low.parquet` exclude 5.
+        let winners = [
+            (
+                1,
+                vec![
+                    commit_info(None),
+                    add_with_stats("low.parquet", stats_for(&id, 1, 3), true),
+                ],
+            ),
+            (
+                2,
+                vec![
+                    commit_info(None),
+                    add_with_stats("high.parquet", stats_for(&id, 4, 9), true),
+                ],
+            ),
+        ];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_row_changes(&executor)?;
+        let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(rows, vec![row_change(2, "high.parquet", "insert", None)]);
+        Ok(())
+    }
+
     #[test]
     fn without_a_predicate_every_winner_add_inserts_its_rows() -> Result<()> {
         let (url, _dir) = create_test_table(&[])?;
@@ -3521,6 +3742,46 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn predicate_skips_adds_by_their_partition_values() -> Result<()> {
+        let (url, _dir) = create_partitioned_table()?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let letter = physical_name(&url, "letter")?;
+        let mut txn = declarative_append(&url, &engine)?;
+        stage_reads(
+            &mut txn,
+            &executor,
+            Some(Arc::new(Predicate::eq(col!("letter"), lit("a")))),
+            Some(&["f.parquet"]),
+            false,
+        )?;
+        let winners = [
+            (
+                1,
+                vec![
+                    commit_info(None),
+                    partitioned_add("a.parquet", &letter, "a"),
+                ],
+            ),
+            (
+                2,
+                vec![
+                    commit_info(None),
+                    partitioned_add("b.parquet", &letter, "b"),
+                ],
+            ),
+        ];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_row_changes(&executor)?;
+        let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(rows, vec![row_change(1, "a.parquet", "insert", None)]);
+        Ok(())
+    }
+
     #[test]
     fn restored_rows_insert_their_row_indexes() -> Result<()> {
         let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
@@ -3559,6 +3820,32 @@ mod tests {
     }
 
     #[test]
+    fn predicate_whose_scan_returned_no_file_still_inserts_matching_adds() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let mut txn = declarative_append(&url, &engine)?;
+        stage_reads(&mut txn, &executor, Some(id_equals(7)), Some(&[]), false)?;
+        // T's scan returned no file, so the remove of `f.parquet` gives no delete.
+        let winners = [(
+            1,
+            vec![
+                commit_info(None),
+                add_with_stats("h.parquet", stats_for("id", 7, 7), true),
+                add_with_stats("low.parquet", stats_for("id", 1, 3), true),
+                remove_json("f.parquet", None, true),
+            ],
+        )];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_row_changes(&executor)?;
+        let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(rows, vec![row_change(1, "h.parquet", "insert", None)]);
+        Ok(())
+    }
+
+    #[test]
     fn no_scan_gives_no_rows_for_a_winner_add() -> Result<()> {
         let (url, _dir) = create_test_table(&[])?;
         let engine = SyncEngine::new();
@@ -3574,6 +3861,106 @@ mod tests {
         let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
 
         assert!(rows.is_empty());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::false_predicate(
+        Predicate::FALSE,
+        vec![(1, vec![
+            commit_info(None),
+            add_with_stats("h.parquet", stats_for("id", 1, 3), true),
+            remove_json("f.parquet", None, true),
+        ])],
+        vec![row_change(1, "f.parquet", "delete", None)],
+    )]
+    #[case::true_predicate(
+        Predicate::TRUE,
+        vec![(1, vec![
+            commit_info(None),
+            add_with_stats("low.parquet", stats_for("id", 1, 3), true),
+        ])],
+        vec![row_change(1, "low.parquet", "insert", None)],
+    )]
+    // `id + 1 = 6` references `id`, but data skipping can't evaluate the sum over stats.
+    #[case::predicate_that_cannot_skip_files(
+        Predicate::eq(col!("id") + lit(1i64), lit(6i64)),
+        vec![(1, vec![
+            commit_info(None),
+            add_with_stats("low.parquet", stats_for("id", 1, 3), true),
+            add_with_stats("high.parquet", stats_for("id", 4, 9), true),
+        ])],
+        vec![
+            row_change(1, "high.parquet", "insert", None),
+            row_change(1, "low.parquet", "insert", None),
+        ],
+    )]
+    #[case::add_without_stats(
+        Predicate::eq(col!("id"), lit(5i64)),
+        vec![(1, vec![
+            commit_info(None),
+            add_json("no_stats.parquet", None, true),
+            add_with_stats("low.parquet", stats_for("id", 1, 3), true),
+        ])],
+        vec![row_change(1, "no_stats.parquet", "insert", None)],
+    )]
+    fn winner_row_changes_under_a_predicate(
+        #[case] predicate: Predicate,
+        #[case] winners: Vec<(Version, Vec<Value>)>,
+        #[case] expected: Vec<RowChange>,
+    ) -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let mut txn = declarative_append(&url, &engine)?;
+        stage_reads(
+            &mut txn,
+            &executor,
+            Some(Arc::new(predicate)),
+            Some(&["f.parquet"]),
+            false,
+        )?;
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_row_changes(&executor)?;
+        let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(rows, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_in_an_unread_file_inserts_when_its_stats_may_match() -> Result<()> {
+        let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let mut txn = declarative_append(&url, &engine)?;
+        // T reads `f.parquet` only, so `u.parquet` and `v.parquet` are unread files.
+        stage_reads(
+            &mut txn,
+            &executor,
+            Some(id_equals(2)),
+            Some(&["f.parquet"]),
+            false,
+        )?;
+        // Winner 1 restores row 2 of `u.parquet`. Its stats may match `id = 2`. Winner 2 restores
+        // row 2 of `v.parquet`, whose stats exclude 2.
+        let winners = [
+            (
+                1,
+                dv_update_commit("u.parquet", &[2, 4], &[4], stats_for("id", 1, 3))?,
+            ),
+            (
+                2,
+                dv_update_commit("v.parquet", &[2, 4], &[4], stats_for("id", 4, 9))?,
+            ),
+        ];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_row_changes(&executor)?;
+        let rows = row_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(rows, vec![row_change(1, "u.parquet", "insert", Some(2))]);
         Ok(())
     }
 

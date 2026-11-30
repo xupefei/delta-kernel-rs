@@ -227,6 +227,18 @@ pub(crate) fn scan_winners_with_constants<'a>(
     PlanBuilder::scan_json(files, &names, schema)
 }
 
+/// A JSON scan of the winners' commit files, with each row's winner version in `VERSION`.
+pub(crate) fn scan_winners<'a>(
+    winners: impl IntoIterator<Item = &'a WinningCommit>,
+    schema: SchemaRef,
+) -> KernelResult<PlanBuilder> {
+    scan_winners_with_constants(
+        winners.into_iter().map(|winner| (winner, Vec::new())),
+        &[],
+        schema,
+    )
+}
+
 /// Rejects a T that Kernel can't check, or that read nothing but rewrites files.
 ///
 /// Delta Spark doesn't let a writer set SnapshotIsolation as the table level. Kernel can't check T
@@ -267,18 +279,6 @@ fn ensure_winners_follow_checked_version(
         )));
     }
     Ok(())
-}
-
-/// A JSON scan of the winners' commit files, with each row's winner version in `VERSION`.
-fn scan_winners<'a>(
-    winners: impl IntoIterator<Item = &'a WinningCommit>,
-    schema: SchemaRef,
-) -> KernelResult<PlanBuilder> {
-    scan_winners_with_constants(
-        winners.into_iter().map(|winner| (winner, Vec::new())),
-        &[],
-        schema,
-    )
 }
 
 fn winner_versions(winners: &[WinningCommit]) -> Vec<Version> {

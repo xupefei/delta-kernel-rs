@@ -8,7 +8,7 @@ use std::borrow::Cow;
 #[cfg(test)]
 use std::sync::Arc;
 
-use super::data_skipping::as_sql_data_skipping_predicate_with_stats_columns;
+use super::data_skipping::parsed_stats_skipping_predicate;
 use super::state_info::StateInfo;
 use super::{PhysicalPredicate, Scan};
 #[cfg(test)]
@@ -25,7 +25,7 @@ use crate::actions::{ADD_NAME, STATS_PARSED};
 use crate::actions::{ADD_SCHEMA, REMOVE_NAME};
 #[cfg(test)]
 use crate::checkpoint::CheckpointInfo;
-use crate::expressions::{ColumnName, Predicate, lit};
+use crate::expressions::{ColumnName, Predicate};
 #[cfg(test)]
 use crate::expressions::{Expression as Expr, expr};
 use crate::plans::PlanBuilder;
@@ -190,13 +190,11 @@ fn stats_skipping_predicate(state: &StateInfo) -> Option<Predicate> {
         .iter()
         .flat_map(|s| s.fields().map(|f| ColumnName::new([f.name()])))
         .collect();
-    let skipping = as_sql_data_skipping_predicate_with_stats_columns(
+    let skipping = parsed_stats_skipping_predicate(
         pred,
         &partition_column_names,
         &state.eligible_physical_stats_columns,
     )?;
-    // A null skipping verdict means the available metadata cannot prove the file is skippable.
-    let skipping = Predicate::distinct(skipping, lit(false));
     let mut prefixer = MetadataSkippingColumnPrefixer;
     Some(prefixer.transform_pred(&skipping).into_owned())
 }

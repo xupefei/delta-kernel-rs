@@ -89,6 +89,24 @@ pub(crate) fn as_sql_data_skipping_predicate_with_stats_columns(
     DataSkippingPredicateCreator::new(partition_columns, stats_columns).eval_sql_where(pred)
 }
 
+/// Returns the skipping predicate of `pred` over the top-level `stats_parsed` and
+/// `partitionValues_parsed` columns of a plan, or `None` when `pred` is not eligible for data
+/// skipping.
+///
+/// The predicate keeps a file unless it is FALSE, so a NULL verdict keeps the file, as in
+/// [`DataSkippingFilter`]. `pred` is over physical column names. `partition_columns` and
+/// `stats_columns` have the meaning given in [`as_sql_data_skipping_predicate_with_stats_columns`].
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn parsed_stats_skipping_predicate(
+    pred: &Pred,
+    partition_columns: &HashSet<ColumnName>,
+    stats_columns: &HashSet<ColumnName>,
+) -> Option<Pred> {
+    let skipping =
+        as_sql_data_skipping_predicate_with_stats_columns(pred, partition_columns, stats_columns)?;
+    Some(Pred::distinct(skipping, lit(false)))
+}
+
 pub(crate) struct DataSkippingFilter {
     /// Evaluator that extracts file-level statistics from the input batch. The caller provides
     /// the expression at construction time, which determines where stats come from:
