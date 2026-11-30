@@ -336,6 +336,11 @@ pub(crate) fn scan_winners<'a>(
     )
 }
 
+pub(crate) fn to_version(version: i64) -> KernelResult<Version> {
+    Version::try_from(version)
+        .map_err(|_| KernelError::internal_error(format!("Negative winner version {version}")))
+}
+
 /// Returns the part of the table that T read, from the facts of T.
 ///
 /// A read predicate counts as a read, with or without read files. Its partition conjuncts select
@@ -407,9 +412,4 @@ fn visit_batches<V: RowVisitor + Default>(result: PlanResult) -> KernelResult<V>
         visitor.visit_rows_of(batch?.as_ref())?;
     }
     Ok(visitor)
-}
-
-fn to_version(version: i64) -> KernelResult<Version> {
-    Version::try_from(version)
-        .map_err(|_| KernelError::internal_error(format!("Negative winner version {version}")))
 }

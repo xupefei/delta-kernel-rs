@@ -82,7 +82,7 @@ pub(super) fn dv_delete_winner(
 }
 
 /// A winner that deletes rows 3 and 8 of `f`: its deletion vector goes from {2} to {2, 3, 8}.
-fn winner_f_to_2_3_8() -> Result<(Version, Vec<Value>)> {
+pub(super) fn winner_f_to_2_3_8() -> Result<(Version, Vec<Value>)> {
     Ok((3, dv_delete_winner("f", Some(&[2]), &[2, 3, 8], false)?))
 }
 
@@ -237,7 +237,7 @@ pub(super) fn base_table(
 }
 
 /// T's read predicate: `id IN (5, 7)`.
-fn t_read_predicate() -> Predicate {
+pub(super) fn t_read_predicate() -> Predicate {
     Predicate::or(
         Predicate::eq(col!("id"), lit(5i64)),
         Predicate::eq(col!("id"), lit(7i64)),
