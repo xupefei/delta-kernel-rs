@@ -471,7 +471,7 @@ pub(super) fn removes_ref(
 
 /// Stages one `remove_files_ref` relation of `file_ids` on `txn`, with one row per entry of
 /// `file_ids`.
-pub(super) fn stage_removes(
+pub(in crate::transaction) fn stage_removes(
     txn: &mut Transaction<UpdateTable, Declarative>,
     executor: &dyn ScopedPlanExecutor,
     file_ids: &[&str],
@@ -495,7 +495,7 @@ pub(super) fn dv_descriptor(
 }
 
 /// Retains a one-row `new_dvs` relation that gives `file` the deletion vector `dv`.
-pub(super) fn stage_new_dv(
+pub(in crate::transaction) fn stage_new_dv(
     executor: &ScopedSyncPlanExecutor,
     file: &str,
     dv: &DeletionVectorDescriptor,
@@ -542,7 +542,7 @@ fn new_dv_row(file: &str, dv: &DeletionVectorDescriptor) -> KernelResult<Vec<Sca
 
 /// Retains the scan rows of `snapshot`, as the existing files of a deletion vector update. Each
 /// scan-metadata batch keeps its selected rows, and the batches form one relation.
-pub(super) fn stage_scan_rows(
+pub(in crate::transaction) fn stage_scan_rows(
     executor: &ScopedSyncPlanExecutor,
     engine: &dyn Engine,
     snapshot: &SnapshotRef,
@@ -588,6 +588,20 @@ pub(in crate::transaction) fn inline_dv(rows: &[u64]) -> KernelResult<DeletionVe
         i64::try_from(cardinality)
             .map_err(|_| KernelError::generic("Deletion vector cardinality is too large"))?,
     )
+}
+
+/// The `deletionVector` struct scalar of `dv`, as a lookup row holds it.
+pub(in crate::transaction) fn dv_scalar(dv: &DeletionVectorDescriptor) -> KernelResult<Scalar> {
+    Ok(Scalar::Struct(StructData::try_new(
+        DeletionVectorDescriptor::schema_ref().clone(),
+        vec![
+            Scalar::from(dv.storage_type.to_string()),
+            Scalar::from(dv.path_or_inline_dv.clone()),
+            Scalar::from(dv.offset),
+            Scalar::from(dv.size_in_bytes),
+            Scalar::from(dv.cardinality),
+        ],
+    )?))
 }
 
 /// Asserts that the table at `url` has no commit file at `version`.
