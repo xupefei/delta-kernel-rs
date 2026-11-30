@@ -1,8 +1,12 @@
 use rstest::rstest;
 
 use super::*;
+use crate::action_reconciliation::plan::VERSION;
 use crate::expressions::{Predicate, col};
+use crate::schema::{DataType, StructField, StructType};
+use crate::transaction::declarative::FILE_ID_NAME;
 use crate::transaction::occ::ConflictKind::Occ;
+use crate::transaction::occ::first_file_conflict;
 use crate::transaction::occ::view_checks::select_read_append_versions;
 use crate::transaction::occ::winner_rules::{
     ROW_TRACKING_BACKFILL_OPERATION, ROW_TRACKING_UNBACKFILL_OPERATION,
@@ -343,4 +347,50 @@ fn partition_schema_selects_adds(
         partition_conflict(schema, predicate, winner_add),
         write_at_7(OccCheck::ReadAppend)
     );
+}
+
+/// An engine check row with a NULL version or file ID fails the first file-level conflict, and the
+/// error names the check.
+#[rstest]
+fn null_violation_of_an_engine_check_names_the_check(
+    #[values(OccCheck::ReadAppend, OccCheck::ReadDelete, OccCheck::DeleteDelete)] check: OccCheck,
+    #[values(true, false)] null_version: bool,
+) -> KernelResult<()> {
+    let schema = Arc::new(StructType::try_new(vec![
+        StructField::nullable(VERSION, DataType::LONG),
+        StructField::nullable(FILE_ID_NAME, DataType::STRING),
+    ])?);
+    let row = if null_version {
+        vec![Scalar::Null(DataType::LONG), Scalar::from("f")]
+    } else {
+        vec![Scalar::from(3i64), Scalar::Null(DataType::STRING)]
+    };
+    let engine_rows = PlanBuilder::values(schema.clone(), vec![row])?;
+    let no_rows = || PlanBuilder::values(schema.clone(), Vec::new());
+    let (read_append, read_delete, delete_delete) = match check {
+        OccCheck::ReadAppend => (engine_rows, no_rows()?, no_rows()?),
+        OccCheck::ReadDelete => (no_rows()?, engine_rows, no_rows()?),
+        OccCheck::DeleteDelete => (no_rows()?, no_rows()?, engine_rows),
+    };
+    let executor = SyncPlanExecutor::default().get_scoped();
+
+    let err = first_file_conflict(&[], &executor, read_append, read_delete, delete_delete)
+        .expect_err("a NULL violation row must fail");
+
+    let name: &str = check.into();
+    let reason = if null_version {
+        "a NULL version"
+    } else {
+        "a NULL file_id"
+    };
+    assert!(
+        matches!(err, KernelError::InvalidTransactionState(_)),
+        "unexpected error: {err}"
+    );
+    assert!(
+        err.to_string()
+            .contains(&format!("ConflictChecks::{name} returns {reason}")),
+        "unexpected error: {err}"
+    );
+    Ok(())
 }

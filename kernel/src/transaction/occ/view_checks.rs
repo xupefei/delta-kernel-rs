@@ -28,11 +28,25 @@ use crate::transaction::rebase::CONFLICT_VIOLATIONS_SCHEMA;
 use crate::{KernelError, KernelResult, Version, version_as_i64};
 
 pub(super) const CHECK: &str = "check";
+pub(super) const ROWS: &str = "rows";
+pub(super) const FILE_IDS: &str = "file_ids";
 const CHANGE_KIND: &str = "change_kind";
 
+/// The rows of a violation: the winner version and file ID of a check. The engine contract
+/// declares both not null. The NULL checks guard against an engine that breaks that contract.
 static VIOLATION_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    not_null (VERSION): LONG,
+    nullable (VERSION): LONG,
+    nullable (FILE_ID_NAME): STRING,
     not_null (CHECK): STRING,
+};
+
+/// One row for each check and version. `ROWS` counts its violations, and `FILE_IDS` counts those
+/// with a file ID.
+pub(super) static VIOLATION_GROUP_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null (CHECK): STRING,
+    nullable (VERSION): LONG,
+    not_null (ROWS): LONG,
+    not_null (FILE_IDS): LONG,
 };
 
 /// A file-level check. The variant order is the order in which Kernel reports one version's checks.
@@ -117,11 +131,12 @@ pub(crate) fn delete_delete(
     file_rows(removes)
 }
 
-/// Projects the rows of a file-level check to `{version, check}`, one row for each violation.
+/// Projects the rows of a file-level check to `{version, file_id, check}`, one row for each
+/// violation.
 pub(super) fn violations(branch: PlanBuilder, check: OccCheck) -> KernelResult<PlanBuilder> {
     let name: &'static str = check.into();
     branch.project(
-        Expression::struct_from([col!(VERSION), lit(name)]),
+        Expression::struct_from([col!(VERSION), col!(FILE_ID_NAME), lit(name)]),
         VIOLATION_SCHEMA.clone(),
     )
 }
@@ -229,12 +244,12 @@ struct OccViolationVisitor(Vec<(Version, OccCheck)>);
 impl RowVisitor for OccViolationVisitor {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
         static COLUMNS: LazyLock<ColumnNamesAndTypes> =
-            LazyLock::new(|| VIOLATION_SCHEMA.leaves(None));
+            LazyLock::new(|| VIOLATION_GROUP_SCHEMA.leaves(None));
         COLUMNS.as_ref()
     }
 
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        let [version, check] = getters else {
+        let [check, version, rows, file_ids] = getters else {
             return Err(KernelError::internal_error(format!(
                 "Unexpected OCC getter count {}",
                 getters.len()
@@ -245,8 +260,20 @@ impl RowVisitor for OccViolationVisitor {
             let occ_check = check_name.parse().map_err(|_| {
                 KernelError::internal_error(format!("Unknown OCC check {check_name:?}"))
             })?;
-            self.0
-                .push((to_version(version.get(row, VERSION)?)?, occ_check));
+            let version: Option<i64> = version.get_opt(row, VERSION)?;
+            let Some(version) = version else {
+                return Err(KernelError::invalid_transaction_state(format!(
+                    "ConflictChecks::{check_name} returns a NULL version"
+                )));
+            };
+            let rows: i64 = rows.get(row, ROWS)?;
+            let file_ids: i64 = file_ids.get(row, FILE_IDS)?;
+            if file_ids != rows {
+                return Err(KernelError::invalid_transaction_state(format!(
+                    "ConflictChecks::{check_name} returns a NULL file_id"
+                )));
+            }
+            self.0.push((to_version(version)?, occ_check));
         }
         Ok(())
     }

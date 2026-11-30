@@ -36,7 +36,9 @@ mod tests;
 pub use file_level_checks::FileLevelChecks;
 pub(crate) use read_predicate::partition_only_conjuncts;
 pub use view_checks::OccCheck;
-use view_checks::{CHECK, delete_delete, first_occ_conflict, read_append, read_delete, violations};
+use view_checks::{
+    CHECK, FILE_IDS, ROWS, delete_delete, first_occ_conflict, read_append, read_delete, violations,
+};
 pub(crate) use winner_facts::{WinnerDomain, WinnerFacts, read_winner_facts, read_winner_txn_id};
 pub use winner_rules::WinnerRule;
 pub(crate) use winner_rules::{
@@ -49,12 +51,13 @@ use crate::action_reconciliation::plan::VERSION;
 use crate::committer::WinningCommit;
 use crate::engine_data::RowVisitor;
 use crate::expressions::{Scalar, column_name};
-use crate::plans::ir::nodes::ScanFile;
+use crate::plans::ir::nodes::{Agg, ScanFile};
 use crate::plans::{Operation, PlanBuilder, PlanResult, ScopedPlanExecutor};
 use crate::row_tracking::ROW_TRACKING_DOMAIN_NAME;
 use crate::schema::SchemaRef;
 use crate::table_properties::IsolationLevel;
 use crate::transaction::conflict_view::{ConflictView, TxnFacts};
+use crate::transaction::declarative::FILE_ID_NAME;
 use crate::{KernelError, KernelResult, PredicateRef, Version, version_as_i64};
 
 /// A conflict between T and a winning commit, found by the base OCC checks.
@@ -244,9 +247,10 @@ fn first_file_conflict(
         violations(read_delete_rows, OccCheck::ReadDelete)?,
         violations(delete_delete_rows, OccCheck::DeleteDelete)?,
     ])?
-    // One row for each (check, version). Nothing reads the count.
+    // One row for each (check, version). The two counts let the visitor reject a NULL file ID.
     .aggregate_by([column_name!(CHECK), column_name!(VERSION)], |aggs| {
-        aggs.count_star()
+        aggs.aggregate_as(Agg::count_star(), ROWS)
+            .aggregate_as(Agg::count(column_name!(FILE_ID_NAME)), FILE_IDS)
     })?
     .build()?;
     let rows = ex.execute_op(Operation::QueryPlan(plan))?;
