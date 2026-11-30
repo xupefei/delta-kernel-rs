@@ -38,9 +38,10 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     ///    timestamp, its staged changes and its non-file changes, such as domain metadata and
     ///    `txn` versions. When it staged read files, its read files are those of
     ///    [`ConflictView::txn_read_files`]. A provided row-tracking high-water mark is kept only
-    ///    when the latest snapshot's mark is not above the read snapshot's. The column-default,
-    ///    CHECK-constraint and generated-column acknowledgements are not kept. The connector
-    ///    acknowledges them again.
+    ///    when the latest snapshot's mark is not above the read snapshot's. Its column-default,
+    ///    CHECK-constraint and generated-column acknowledgements are kept only when the latest
+    ///    snapshot has the same metadata and protocol as its read snapshot. Otherwise, the
+    ///    connector acknowledges them again.
     ///
     /// Commit the result with [`Transaction::commit_declarative`] and the same executor scope. If
     /// another winner commits first, that commit returns `Conflicted` again.

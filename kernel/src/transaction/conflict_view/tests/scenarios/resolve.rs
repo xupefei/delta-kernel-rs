@@ -16,7 +16,7 @@ use crate::plans::{Operation, Plan, PlanExecutor, PlanResult, RelationRef, Scope
 use crate::schema::{DataType, StructField, StructType, schema_ref};
 use crate::transaction::declarative::test_utils::{
     ConflictCommitter, assert_error_containing, assert_no_version_written, commit_actions,
-    create_test_table, declarative_append, declarative_append_with, deleted_rows,
+    create_test_table, declarative_append, declarative_append_with, deleted_rows, stage_add,
     stage_deleted_rows, stage_new_dv, stage_scan_rows,
 };
 use crate::transaction::occ::{Conflict, ConflictKind, FileLevelChecks, OccCheck, WinnerRule};
@@ -1302,5 +1302,266 @@ fn resolve_fails_a_domain_that_t_and_a_winner_both_set() -> Result<()> {
         conflict.kind(),
         ConflictKind::Winner(WinnerRule::DomainConflict)
     );
+    Ok(())
+}
+
+/// A rule whose acknowledgement T gives before it writes.
+#[derive(Clone, Copy, Debug)]
+enum Rule {
+    #[cfg(feature = "check-constraints-in-dev")]
+    CheckConstraint,
+    ColumnDefault,
+    GeneratedColumn,
+}
+
+impl Rule {
+    /// The writer feature that enforces the rule.
+    fn feature(self) -> &'static str {
+        match self {
+            #[cfg(feature = "check-constraints-in-dev")]
+            Rule::CheckConstraint => "checkConstraints",
+            Rule::ColumnDefault => "allowColumnDefaults",
+            Rule::GeneratedColumn => "generatedColumns",
+        }
+    }
+
+    /// The acknowledgement method. A write without it fails with an error that names it.
+    fn ack_method(self) -> &'static str {
+        match self {
+            #[cfg(feature = "check-constraints-in-dev")]
+            Rule::CheckConstraint => "ack_check_constraints",
+            Rule::ColumnDefault => "ack_column_defaults",
+            Rule::GeneratedColumn => "ack_generated_columns",
+        }
+    }
+
+    fn acknowledge(self, txn: &mut Transaction<UpdateTable, Declarative>) {
+        match self {
+            #[cfg(feature = "check-constraints-in-dev")]
+            Rule::CheckConstraint => txn.ack_check_constraints(),
+            Rule::ColumnDefault => txn.ack_column_defaults(),
+            Rule::GeneratedColumn => txn.ack_generated_columns(),
+        }
+    }
+
+    /// Changes `metadata` so that the rule applies to its table.
+    fn add_to_metadata(self, metadata: &mut Value) -> Result<()> {
+        match self {
+            #[cfg(feature = "check-constraints-in-dev")]
+            Rule::CheckConstraint => {
+                metadata["configuration"]["delta.constraints.positive"] = json!("id > 0");
+                Ok(())
+            }
+            Rule::ColumnDefault => set_id_field_metadata(metadata, "CURRENT_DEFAULT", json!("1")),
+            Rule::GeneratedColumn => {
+                set_id_field_metadata(metadata, "delta.generationExpression", json!("id + 1"))
+            }
+        }
+    }
+}
+
+/// The winner that commits after T reads the table.
+#[derive(Clone, Copy, Debug)]
+enum RuleWinner {
+    /// The winner adds a file.
+    Data,
+    /// The winner changes a table property, and tags the commit as an identity-only update. Kernel
+    /// lets such a winner pass its metadata rule.
+    IdentityMetadata,
+}
+
+/// Sets `key` to `value` in the metadata of the field `id` of the schema of `metadata`.
+fn set_id_field_metadata(metadata: &mut Value, key: &str, value: Value) -> Result<()> {
+    let schema_text = metadata["schemaString"]
+        .as_str()
+        .ok_or_else(|| KernelError::generic("The metaData action has no schemaString"))?;
+    let mut schema: Value =
+        serde_json::from_str(schema_text).map_err(|e| KernelError::generic(e.to_string()))?;
+    let field = schema["fields"]
+        .as_array_mut()
+        .and_then(|fields| fields.iter_mut().find(|field| field["name"] == "id"))
+        .ok_or_else(|| KernelError::generic("The schema has no field id"))?;
+    field["metadata"][key] = value;
+    metadata["schemaString"] = json!(schema.to_string());
+    Ok(())
+}
+
+/// Returns the first action of type `action_type` in commit `version` of the table at `url`.
+fn first_action(url: &Url, version: Version, action_type: &str) -> Result<Value> {
+    commit_actions(url, version, action_type)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            KernelError::generic(format!("Version {version} has no {action_type} action")).into()
+        })
+}
+
+/// Writes version 1 of the table at `url`. It enables the writer feature of `rule`, and adds the
+/// rule to the metadata.
+fn write_rule_setup(url: &Url, rule: Rule) -> Result<()> {
+    let mut protocol = first_action(url, 0, "protocol")?;
+    protocol["minWriterVersion"] = json!(7);
+    let mut writer_features = protocol["writerFeatures"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    writer_features.push(json!(rule.feature()));
+    protocol["writerFeatures"] = json!(writer_features);
+
+    let mut metadata = first_action(url, 0, "metaData")?;
+    rule.add_to_metadata(&mut metadata)?;
+    write_winners(
+        url,
+        &[(
+            1,
+            vec![json!({"protocol": protocol}), json!({"metaData": metadata})],
+        )],
+    );
+    Ok(())
+}
+
+/// Returns a winner at `version` that changes the configuration of the metadata of version `from`,
+/// and tags the commit as an identity-only metadata update.
+fn identity_metadata_winner(
+    url: &Url,
+    from: Version,
+    version: Version,
+) -> Result<(Version, Vec<Value>)> {
+    let mut metadata = first_action(url, from, "metaData")?;
+    metadata["configuration"]["test.changed"] = json!("true");
+    let tags = json!({"delta.identity.schemaUpdate": "true"});
+    Ok((
+        version,
+        vec![commit_info(Some(tags)), json!({"metaData": metadata})],
+    ))
+}
+
+#[cfg(feature = "check-constraints-in-dev")]
+#[rstest]
+#[case::data_winner(RuleWinner::Data, false)]
+#[case::data_winner_with_new_acknowledgement(RuleWinner::Data, true)]
+#[case::metadata_winner(RuleWinner::IdentityMetadata, false)]
+#[case::metadata_winner_with_new_acknowledgement(RuleWinner::IdentityMetadata, true)]
+fn check_constraint_acknowledgement_carries_only_when_the_rule_is_unchanged(
+    #[case] winner: RuleWinner,
+    #[case] acknowledge_again: bool,
+) -> Result<()> {
+    assert_rebase_carries_a_rule_acknowledgement(Rule::CheckConstraint, winner, acknowledge_again)
+}
+
+#[rstest]
+#[case::data_winner(Rule::ColumnDefault, RuleWinner::Data, false)]
+#[case::data_winner_with_new_acknowledgement(Rule::ColumnDefault, RuleWinner::Data, true)]
+#[case::metadata_winner(Rule::ColumnDefault, RuleWinner::IdentityMetadata, false)]
+#[case::metadata_winner_with_new_acknowledgement(
+    Rule::ColumnDefault,
+    RuleWinner::IdentityMetadata,
+    true
+)]
+#[case::generated_column_data_winner(Rule::GeneratedColumn, RuleWinner::Data, false)]
+#[case::generated_column_data_winner_with_new_acknowledgement(
+    Rule::GeneratedColumn,
+    RuleWinner::Data,
+    true
+)]
+#[case::generated_column_metadata_winner(
+    Rule::GeneratedColumn,
+    RuleWinner::IdentityMetadata,
+    false
+)]
+#[case::generated_column_metadata_winner_with_new_acknowledgement(
+    Rule::GeneratedColumn,
+    RuleWinner::IdentityMetadata,
+    true
+)]
+fn rebase_carries_a_rule_acknowledgement_only_when_the_rule_is_unchanged(
+    #[case] rule: Rule,
+    #[case] winner: RuleWinner,
+    #[case] acknowledge_again: bool,
+) -> Result<()> {
+    assert_rebase_carries_a_rule_acknowledgement(rule, winner, acknowledge_again)
+}
+
+/// Rebases T over `winner`, and checks the acknowledgement of `rule` on the rebased transaction.
+fn assert_rebase_carries_a_rule_acknowledgement(
+    rule: Rule,
+    winner: RuleWinner,
+    acknowledge_again: bool,
+) -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    write_rule_setup(&url, rule)?;
+    let mut stale = declarative_append(&url, &engine)?;
+    rule.acknowledge(&mut stale);
+    let stats_schema = stale.stats_schema()?;
+    stale.add_files_ref(stage_add(&executor, &stats_schema, "a", 10, Some(10))?);
+    match winner {
+        RuleWinner::Data => {
+            let mut winning = declarative_append(&url, &engine)?;
+            rule.acknowledge(&mut winning);
+            let winner_stats = winning.stats_schema()?;
+            winning.add_files_ref(stage_add(&executor, &winner_stats, "w", 10, Some(10))?);
+            winning
+                .commit_declarative(&engine, &executor)?
+                .unwrap_committed();
+        }
+        RuleWinner::IdentityMetadata => {
+            write_winners(&url, &[identity_metadata_winner(&url, 1, 2)?]);
+        }
+    }
+    let conflicted = into_conflicted(stale.commit_declarative(&engine, &executor)?)?;
+
+    let mut rebased = rebased_txn(conflicted.resolve(&FileLevelChecks, &executor))?;
+    if acknowledge_again {
+        rule.acknowledge(&mut rebased);
+    }
+    // Kernel checks column defaults when it builds the write state. It checks the other rules
+    // when it commits.
+    let result = match rebased.write_state() {
+        Ok(_) => rebased.commit_declarative(&engine, &executor),
+        Err(error) => Err(error.into()),
+    };
+    if acknowledge_again || matches!(winner, RuleWinner::Data) {
+        assert_eq!(result?.unwrap_committed().commit_version(), 3);
+    } else {
+        assert!(
+            matches!(
+                &result,
+                Err(Error::Kernel(KernelError::InvalidTransactionState(message)))
+                    if message.contains(rule.ack_method())
+            ),
+            "Expected InvalidTransactionState, got {result:?}"
+        );
+        assert_no_version_written(&url, 3)?;
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::data_winner(RuleWinner::Data)]
+#[case::identity_metadata_winner(RuleWinner::IdentityMetadata)]
+fn rebased_transaction_carries_the_row_tracking_acknowledgement(
+    #[case] winner: RuleWinner,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    write_isolation_level(&url, 3, Some("WriteSerializable"))?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
+    match winner {
+        RuleWinner::Data => write_winners(&url, &[blind_append_winner(4, "h")]),
+        RuleWinner::IdentityMetadata => {
+            write_winners(&url, &[identity_metadata_winner(&url, 3, 4)?]);
+        }
+    }
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    let rebased = rebased_txn(conflicted.resolve(&FileLevelChecks, &executor))?;
+    let committed = rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(committed.commit_version(), 5);
     Ok(())
 }
