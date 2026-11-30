@@ -2255,6 +2255,25 @@ mod tests {
         Ok(ids)
     }
 
+    /// The `(version, file_id)` rows of `plan`, sorted. A NULL in either column is an error.
+    fn version_file_rows(
+        executor: &dyn ScopedPlanExecutor,
+        plan: PlanBuilder,
+    ) -> Result<Vec<(i64, String)>> {
+        let mut rows = Vec::new();
+        for batch in execute_batches(executor, plan.build()?)? {
+            let versions = longs(&batch, "version");
+            let file_ids = strings(&batch, "file_id");
+            for (version, file_id) in versions.into_iter().zip(file_ids) {
+                let version = version.ok_or_else(|| KernelError::generic("NULL version"))?;
+                let file_id = file_id.ok_or_else(|| KernelError::generic("NULL file_id"))?;
+                rows.push((version, file_id));
+            }
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
     #[rstest]
     #[case::with_files(true)]
     #[case::no_scan(false)]

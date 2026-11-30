@@ -1,7 +1,10 @@
 use rstest::rstest;
 
 use super::*;
+use crate::engine::sync::plan::SyncPlanExecutor;
+use crate::transaction::ConflictChecks;
 use crate::transaction::occ::ConflictKind::{Occ, Winner};
+use crate::transaction::occ::FileLevelChecks;
 use crate::unit_test_utils::assert_result_error_with_message;
 
 #[rstest]
@@ -230,6 +233,58 @@ fn invalid_loser_fails_detection(
 ) {
     let result = detect_with(adjust, &commits, &[DELETED_FILE], &[DELETED_FILE]);
     assert_result_error_with_message(result, message);
+}
+
+/// The invalid transactions of `invalid_loser_fails_detection`, through each `FileLevelChecks`
+/// method. A manifest-commit T is not a case here: `TxnFacts::is_manifest_commit` is always false
+/// on the declarative path, so no `TxnFacts` can express it.
+#[rstest]
+#[case::table_snapshot_isolation(
+    |facts: &mut TxnFacts| facts.isolation_level = IsolationLevel::SnapshotIsolation,
+    |error: &KernelError| matches!(error, KernelError::Unsupported(_)),
+    "Unsupported: Conflict detection does not support the table isolation level SnapshotIsolation",
+)]
+#[case::read_nothing_with_rewrites(
+    |facts: &mut TxnFacts| {
+        facts.has_read_files = false;
+        facts.read_predicate = None;
+    },
+    |error: &KernelError| matches!(error, KernelError::InvalidTransactionState(_)),
+    "Invalid transaction state: A transaction that removes or re-adds files must pass the files \
+     that it read",
+)]
+fn file_level_checks_reject_an_invalid_loser(
+    #[case] adjust: fn(&mut TxnFacts),
+    #[case] is_expected: fn(&KernelError) -> bool,
+    #[case] message: &str,
+) -> KernelResult<()> {
+    let commits = vec![(7, vec![commit_info("WRITE"), add("f7", DELETED_DATE)])];
+    let mut facts = deleted_date_txn(READ_VERSION);
+    adjust(&mut facts);
+    let view = FakeView::new(&commits, facts, &[DELETED_FILE], &[DELETED_FILE])?;
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let results = [
+        (
+            "read_append",
+            FileLevelChecks.read_append(&view, &executor).map(drop),
+        ),
+        (
+            "read_delete",
+            FileLevelChecks.read_delete(&view, &executor).map(drop),
+        ),
+        (
+            "delete_delete",
+            FileLevelChecks.delete_delete(&view, &executor).map(drop),
+        ),
+    ];
+    for (method, result) in results {
+        assert!(
+            matches!(&result, Err(error) if is_expected(error)),
+            "{method} returned {result:?}"
+        );
+        assert_result_error_with_message(result, message);
+    }
+    Ok(())
 }
 
 #[test]

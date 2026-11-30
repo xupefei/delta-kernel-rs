@@ -20,15 +20,17 @@ use crate::arrow::datatypes::{
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::parquet::arrow::ArrowWriter;
 use crate::schema::schema_ref;
-use crate::transaction::FILE_ID_SCHEMA;
 use crate::transaction::conflict_view::test_utils::{changed_rows_of_file, execute_batches, longs};
 use crate::transaction::declarative::test_utils::{
     create_test_table, declarative_append, stage_add, stage_deleted_rows, stage_new_dv,
     stage_removes, stage_scan_rows,
 };
 use crate::transaction::occ::view_checks::read_delete;
-use crate::transaction::occ::{Conflict, ConflictKind, OccCheck, WinnerRule, detect_conflicts};
-use crate::unit_test_utils::metadata_action;
+use crate::transaction::occ::{
+    Conflict, ConflictKind, FileLevelChecks, OccCheck, WinnerRule, detect_conflicts,
+};
+use crate::transaction::{ConflictChecks, DeleteDelete, FILE_ID_SCHEMA};
+use crate::unit_test_utils::{assert_result_error_with_message, metadata_action};
 
 /// The version of the first winner's conflict. T reads version 2.
 const CONFLICT_VERSION: Version = 3;
@@ -765,5 +767,87 @@ fn read_files_of_a_scan_with_no_file_are_empty() -> Result<()> {
 
     let read_files = conflicted.txn_read_files(&executor)?;
     assert_eq!(file_ids(&executor, read_files)?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn file_level_plans_give_the_base_rows_on_deletes_in_two_files() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let spec = scenario_spec(Scenario::DeletesInTwoFiles)?;
+    let conflicted = conflict_for(&url, &engine, &executor, &spec)?;
+
+    // Winner 2 of `DeletesInTwoFiles`, at version 4, adds a deletion vector to `g`, which T
+    // doesn't read. Read-append still lists it.
+    let read_append = FileLevelChecks.read_append(&conflicted, &executor)?;
+    assert_eq!(
+        version_file_rows(&executor, read_append)?,
+        vec![(3, "f".to_string()), (4, "g".to_string())]
+    );
+    let read_delete = FileLevelChecks.read_delete(&conflicted, &executor)?;
+    assert_eq!(
+        version_file_rows(&executor, read_delete)?,
+        vec![(3, "f".to_string())]
+    );
+    let DeleteDelete { violations, merges } =
+        FileLevelChecks.delete_delete(&conflicted, &executor)?;
+    assert!(merges.is_none());
+    assert_eq!(
+        version_file_rows(&executor, violations)?,
+        vec![(3, "f".to_string())]
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::deletes_in_two_files(Scenario::DeletesInTwoFiles)]
+#[case::two_deletes_of_one_file(Scenario::TwoDeletesOfOneFile)]
+#[case::restores_a_row(Scenario::RestoresARow)]
+#[case::t_also_removes_a_file(Scenario::TAlsoRemovesAFile)]
+fn delete_delete_violations_cover_every_file_conflict(#[case] scenario: Scenario) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = conflict_for(&url, &engine, &executor, &scenario_spec(scenario)?)?;
+
+    let file_conflicts = version_file_rows(
+        &executor,
+        PlanBuilder::relation_source(conflicted.file_conflicts(&executor)?),
+    )?;
+    assert!(!file_conflicts.is_empty());
+    let DeleteDelete { violations, merges } =
+        FileLevelChecks.delete_delete(&conflicted, &executor)?;
+    assert!(merges.is_none());
+    let violations = version_file_rows(&executor, violations)?;
+    for row in &file_conflicts {
+        assert!(
+            violations.contains(row),
+            "file conflict {row:?} is not a violation"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn file_level_checks_fail_a_rewrite_without_reads_like_base_detection() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    // T deletes rows of `f` and reads nothing, so it has no read files and no read predicate.
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.ack_row_tracking_preservation();
+    txn.delete_rows_ref(stage_deleted_rows(&executor, "f", &[5, 7])?);
+    write_winners(&url, &scenario_spec(Scenario::DeletesInTwoFiles)?.winners);
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
+    let message = "must pass the files that it read";
+    assert_result_error_with_message(detect_conflicts(&conflicted, &executor), message);
+    assert_result_error_with_message(FileLevelChecks.read_append(&conflicted, &executor), message);
+    assert_result_error_with_message(FileLevelChecks.read_delete(&conflicted, &executor), message);
+    assert_result_error_with_message(
+        FileLevelChecks.delete_delete(&conflicted, &executor),
+        message,
+    );
     Ok(())
 }

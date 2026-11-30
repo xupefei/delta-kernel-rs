@@ -24,6 +24,7 @@
 //!
 //! [`ConflictView`]: crate::transaction::conflict_view::ConflictView
 
+mod file_level_checks;
 mod read_predicate;
 pub(crate) mod view_checks;
 mod winner_facts;
@@ -32,6 +33,7 @@ mod winner_rules;
 #[cfg(test)]
 mod tests;
 
+pub use file_level_checks::FileLevelChecks;
 pub(crate) use read_predicate::partition_only_conjuncts;
 pub use view_checks::OccCheck;
 use view_checks::{CHECK, delete_delete, first_occ_conflict, read_append, read_delete, violations};
