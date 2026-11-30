@@ -9,7 +9,6 @@ use rstest::rstest;
 
 use super::*;
 use super::{CONFLICT_VERSION, Scenario, base_table, conflict_for, scenario_spec, stage_t};
-use crate::KernelResult;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
 use crate::plans::{Operation, Plan, PlanExecutor, PlanResult, RelationRef, ScopedPlanExecutor};
 use crate::schema::{DataType, StructField, StructType, schema_ref};
@@ -23,6 +22,7 @@ use crate::transaction::rebase::{
     MERGED_DOMAINS_SCHEMA, Rebase,
 };
 use crate::unit_test_utils::metadata_action;
+use crate::{KernelResult, SchemaRef};
 
 /// A set of answers for the `ConflictChecks` methods. A file-level method without an answer uses
 /// [`FileLevelChecks`]. `merge_domains` without an answer merges no domain.
@@ -513,6 +513,100 @@ fn resolve_reports_a_violation_before_a_contract_breach() -> Result<()> {
     Ok(())
 }
 
+/// The ways in which a check returns a plan with another schema than the one of its method.
+#[derive(Debug, Clone, Copy)]
+enum BadSchema {
+    MissingFileId,
+    FileIdOfAnotherType,
+    NullableFileId,
+    ExtraColumn,
+}
+
+/// Returns the schema that `case` gives the rows of `read_append`.
+fn bad_violations_schema(case: BadSchema) -> KernelResult<SchemaRef> {
+    let version = StructField::not_null("version", DataType::LONG);
+    let fields = match case {
+        BadSchema::MissingFileId => vec![version],
+        BadSchema::FileIdOfAnotherType => {
+            vec![version, StructField::not_null("file_id", DataType::LONG)]
+        }
+        BadSchema::NullableFileId => {
+            vec![version, StructField::nullable("file_id", DataType::STRING)]
+        }
+        BadSchema::ExtraColumn => vec![
+            version,
+            StructField::not_null("file_id", DataType::STRING),
+            StructField::nullable("extra", DataType::STRING),
+        ],
+    };
+    Ok(Arc::new(StructType::try_new(fields)?))
+}
+
+#[rstest]
+#[case::missing_column(BadSchema::MissingFileId, "returns no column 'file_id'")]
+#[case::column_of_another_type(BadSchema::FileIdOfAnotherType, "returns column 'file_id' of type")]
+#[case::nullable_column(BadSchema::NullableFileId, "returns column 'file_id' as nullable")]
+#[case::extra_column(BadSchema::ExtraColumn, "returns an extra column")]
+fn resolve_checks_the_schema_of_a_read_append_plan(
+    #[case] case: BadSchema,
+    #[case] message: &str,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = conflict_for(
+        &url,
+        &engine,
+        &executor,
+        &scenario_spec(Scenario::DeletesInTwoFiles)?,
+    )?;
+    let checks = SetChecks {
+        read_append: Some(PlanBuilder::values(
+            bad_violations_schema(case)?,
+            Vec::new(),
+        )?),
+        ..Default::default()
+    };
+
+    let result = conflicted.resolve(&checks, &executor);
+
+    let message = format!("ConflictChecks::read_append {message}");
+    assert_error_containing(
+        result,
+        |error| matches!(error, Error::Kernel(KernelError::Schema(_))),
+        &message,
+    )
+}
+
+#[test]
+fn resolve_checks_the_schema_of_the_merges() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = conflict_for(
+        &url,
+        &engine,
+        &executor,
+        &scenario_spec(Scenario::DeletesInTwoFiles)?,
+    )?;
+    let merge_schema = schema_ref! {
+        not_null "file_id": STRING,
+        nullable "fail_on_overlap": STRING,
+    };
+    let checks = SetChecks {
+        merges: Some(PlanBuilder::values(merge_schema, Vec::new())?),
+        ..no_violations()?
+    };
+
+    let result = conflicted.resolve(&checks, &executor);
+
+    assert_error_containing(
+        result,
+        |error| matches!(error, Error::Kernel(KernelError::Schema(_))),
+        "ConflictChecks::delete_delete returns column 'fail_on_overlap' of type",
+    )
+}
+
 #[rstest]
 #[case::left_out_of_both_lists(
     Scenario::DeletesInTwoFiles,
@@ -703,6 +797,57 @@ fn resolve_in_another_scope_fails_with_the_executor_error() -> Result<()> {
         |error| matches!(error, Error::Kernel(KernelError::Generic(_))),
         "unknown relation id",
     )
+}
+
+/// The `ConflictChecks` method whose plan has the wrong schema.
+#[derive(Debug, Clone, Copy)]
+enum CheckedMethod {
+    ReadAppend,
+    ReadDelete,
+    DeleteDelete,
+}
+
+#[rstest]
+#[case::read_append(CheckedMethod::ReadAppend, "read_append")]
+#[case::read_delete(CheckedMethod::ReadDelete, "read_delete")]
+#[case::delete_delete(CheckedMethod::DeleteDelete, "delete_delete")]
+fn resolve_checks_the_schema_of_each_method(
+    #[case] method: CheckedMethod,
+    #[case] name: &str,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let conflicted = conflict_for(
+        &url,
+        &engine,
+        &executor,
+        &scenario_spec(Scenario::DeletesInTwoFiles)?,
+    )?;
+    let plan = PlanBuilder::values(bad_violations_schema(BadSchema::MissingFileId)?, Vec::new())?;
+    let checks = match method {
+        CheckedMethod::ReadAppend => SetChecks {
+            read_append: Some(plan),
+            ..Default::default()
+        },
+        CheckedMethod::ReadDelete => SetChecks {
+            read_delete: Some(plan),
+            ..Default::default()
+        },
+        CheckedMethod::DeleteDelete => SetChecks {
+            violations: Some(plan),
+            ..Default::default()
+        },
+    };
+
+    let result = conflicted.resolve(&checks, &executor);
+
+    let expected = format!("ConflictChecks::{name} returns no column 'file_id'");
+    assert!(matches!(
+        &result,
+        Err(Error::Kernel(KernelError::Schema(message))) if *message == expected
+    ));
+    Ok(())
 }
 
 #[test]

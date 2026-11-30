@@ -22,7 +22,8 @@ mod resolve;
 ///
 /// Each method returns plans over `view`. `delete_delete` returns a [`DeleteDelete`] of two plans,
 /// and `merge_domains` an optional plan. The caller runs the plans with `ex`, which must be the
-/// scope of `view`. Each plan gives rows of the schema that its method's doc names.
+/// scope of `view`. Each plan gives rows of the schema that its method's doc names. The caller
+/// checks each plan's schema before it runs the plan.
 ///
 /// An engine can delegate `read_append` and `read_delete` to [`FileLevelChecks`], and write
 /// only its own `delete_delete`. [`resolve`] trusts the rows that the engine leaves out of

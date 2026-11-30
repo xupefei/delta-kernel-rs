@@ -7,8 +7,11 @@ mod contract;
 
 use self::contract::ensure_contract;
 use crate::plans::{Operation, PlanBuilder, RelationRef, ScopedPlanExecutor};
+use crate::schema::SchemaRef;
 use crate::transaction::occ::{CheckOutcome, FileCheckPlans, check_winners, ensure_checkable};
-use crate::transaction::rebase::{ConflictChecks, DV_MERGES_SCHEMA, DeleteDelete, Rebase};
+use crate::transaction::rebase::{
+    CONFLICT_VIOLATIONS_SCHEMA, ConflictChecks, DV_MERGES_SCHEMA, DeleteDelete, Rebase,
+};
 use crate::transaction::{ConflictedTransaction, Declarative, UpdateTable};
 use crate::{KernelError, KernelResult, Result};
 
@@ -22,8 +25,9 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     /// 1. Kernel's winner rules: protocol, metadata, domains, `txn` app IDs and row-tracking
     ///    backfill. A winner that breaks a rule returns [`Rebase::Failed`]. Then Kernel rejects a
     ///    manifest commit.
-    /// 2. The three checks of `checks`. The least winner version fails first, then read-append,
-    ///    read-delete and delete-delete. A violation returns [`Rebase::Failed`].
+    /// 2. The three checks of `checks`. Kernel checks the schema of each plan before it runs it.
+    ///    The least winner version fails first, then read-append, read-delete and delete-delete. A
+    ///    violation returns [`Rebase::Failed`].
     /// 3. The contract of [`ConflictChecks::delete_delete`]. Each row of
     ///    `ConflictView::file_conflicts` must be a violation of the same version and file, or a
     ///    merge of its file. Each merged file must have a row of `file_conflicts`, be mergeable in
@@ -50,6 +54,9 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     ///   merges a file that passes the contract of step 3.
     /// - `KernelError::InvalidTransactionState` when the answer of a check breaks the contract of
     ///   step 3, or names a version that is not a winner. Nothing is written.
+    /// - A schema error when a plan of `checks` has a missing column, a column of another type, a
+    ///   nullable column where the schema has a non-null one, or an extra column. The error names
+    ///   the method. Nothing is written.
     /// - The error of `ex` when `ex` is not the scope of the conflict. The relations of the
     ///   conflict exist only in that scope.
     pub fn resolve(
@@ -66,11 +73,21 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
         }
 
         let outcome = check_winners(&self, ex, || {
-            let read_append = checks.read_append(&self, ex)?;
-            let read_delete = checks.read_delete(&self, ex)?;
+            let read_append = checked_plan(
+                "read_append",
+                checks.read_append(&self, ex)?,
+                &CONFLICT_VIOLATIONS_SCHEMA,
+            )?;
+            let read_delete = checked_plan(
+                "read_delete",
+                checks.read_delete(&self, ex)?,
+                &CONFLICT_VIOLATIONS_SCHEMA,
+            )?;
             let DeleteDelete { violations, merges } = checks.delete_delete(&self, ex)?;
+            let violations =
+                checked_plan("delete_delete", violations, &CONFLICT_VIOLATIONS_SCHEMA)?;
             let merges = match merges {
-                Some(merges) => merges,
+                Some(merges) => checked_plan("delete_delete", merges, &DV_MERGES_SCHEMA)?,
                 None => PlanBuilder::values(DV_MERGES_SCHEMA.clone(), Vec::new())?,
             };
             // Each engine plan runs once. The checks below read its retained relation.
@@ -96,6 +113,44 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
         )
         .into())
     }
+}
+
+/// Returns `plan` when its schema is `expected`, the schema of the rows that `method` returns.
+///
+/// A column must exist with the expected type. A non-null column in `expected` must be non-null in
+/// `plan`, and `plan` can't have extra columns.
+fn checked_plan(
+    method: &str,
+    plan: PlanBuilder,
+    expected: &SchemaRef,
+) -> KernelResult<PlanBuilder> {
+    let actual = plan.schema();
+    for field in expected.fields() {
+        let name = field.name();
+        let Some(actual_field) = actual.field(name) else {
+            return Err(KernelError::schema(format!(
+                "ConflictChecks::{method} returns no column '{name}'"
+            )));
+        };
+        if actual_field.data_type() != field.data_type() {
+            return Err(KernelError::schema(format!(
+                "ConflictChecks::{method} returns column '{name}' of type {}, expected {}",
+                actual_field.data_type(),
+                field.data_type()
+            )));
+        }
+        if !field.is_nullable() && actual_field.is_nullable() {
+            return Err(KernelError::schema(format!(
+                "ConflictChecks::{method} returns column '{name}' as nullable, expected not null"
+            )));
+        }
+    }
+    if actual.fields().count() != expected.fields().count() {
+        return Err(KernelError::schema(format!(
+            "ConflictChecks::{method} returns an extra column"
+        )));
+    }
+    Ok(plan)
 }
 
 /// Returns an error when `merges` has a row. A rebase can't apply a merge of a deletion vector.
