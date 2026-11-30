@@ -17,6 +17,7 @@ use crate::arrow::array::Int64Array;
 use crate::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
 };
+use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::parquet::arrow::ArrowWriter;
 use crate::plans::ir::nodes::{DynamicScan, FileType};
 use crate::schema::{MetadataColumnSpec, StructField, schema_ref};
@@ -26,7 +27,9 @@ use crate::transaction::declarative::test_utils::{
     conflict_without_commit, create_test_table, declarative_append, stage_add, stage_new_dv,
     stage_removes, stage_scan_rows,
 };
+use crate::transaction::occ::{Conflict, ConflictKind, OccCheck, WinnerRule, detect_conflicts};
 use crate::transaction::{DELETE_ROWS_SCHEMA, FILE_ID_SCHEMA};
+use crate::unit_test_utils::metadata_action;
 
 /// The version of the first winner's conflict. T reads version 2.
 const CONFLICT_VERSION: Version = 3;
@@ -427,5 +430,99 @@ fn winner_delete_rows_select_dynamic_scan_rows_by_row_index() -> Result<()> {
     }
     deleted.sort();
     assert_eq!(deleted, vec![(Some(3), Some(3)), (Some(8), Some(8))]);
+    Ok(())
+}
+
+/// The version, operation and kind of a conflict, for comparison.
+type ConflictSummary = (Version, Option<String>, ConflictKind);
+
+fn conflict_summary(conflict: Option<Conflict>) -> Option<ConflictSummary> {
+    conflict.map(|conflict| {
+        (
+            conflict.version(),
+            conflict.operation().map(str::to_string),
+            conflict.kind(),
+        )
+    })
+}
+
+/// The winner's deletion vector update re-adds `f`, so the conflict checks report a read-append
+/// conflict at winner 1.
+#[test]
+fn dv_update_winner_reports_a_read_append_conflict_at_winner_one() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let spec = scenario_spec(Scenario::DeletesInTwoFiles)?;
+    let conflicted = conflict_for(&url, &engine, &executor, &spec)?;
+    let detected = conflict_summary(detect_conflicts(
+        &conflicted,
+        conflicted.conflict.winners.commits(),
+        &executor,
+    )?);
+    let expected = (
+        CONFLICT_VERSION,
+        Some("DELETE".to_string()),
+        ConflictKind::Occ(OccCheck::ReadAppend),
+    );
+    assert_eq!(detected, Some(expected));
+    Ok(())
+}
+
+/// A winner that changes the table metadata breaks the metadata rule.
+#[test]
+fn metadata_winner_reports_a_metadata_conflict() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let (txn, lookup) = stage_t(&url, &engine, &executor, false)?;
+    let metadata = metadata_action("test-table", &schema_ref! { nullable "id": LONG }, 0);
+    let metadata = serde_json::to_value(metadata).unwrap();
+    write_winners(
+        &url,
+        &[(CONFLICT_VERSION, vec![commit_info(None), metadata])],
+    );
+    let conflicted = conflict_without_commit(txn, &engine, &executor, &lookup, CONFLICT_VERSION)?;
+    let detected = conflict_summary(detect_conflicts(
+        &conflicted,
+        conflicted.conflict.winners.commits(),
+        &executor,
+    )?);
+    let expected = (
+        CONFLICT_VERSION,
+        Some("WRITE".to_string()),
+        ConflictKind::Winner(WinnerRule::MetadataChanged),
+    );
+    assert_eq!(detected, Some(expected));
+    Ok(())
+}
+
+/// Under WriteSerializable, a blind-append winner gives no conflict when T changes no metadata.
+#[test]
+fn blind_append_winner_under_write_serializable_gives_no_conflict() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    // The base table ends at version 2, so the isolation level is set at version 3.
+    write_isolation_level(&url, 3, Some("WriteSerializable"))?;
+    let (txn, lookup) = stage_t(&url, &engine, &executor, false)?;
+    let conflict_version = 4;
+    let blind_append = json!({"commitInfo": {"operation": "WRITE", "isBlindAppend": true}});
+    write_winners(
+        &url,
+        &[(
+            conflict_version,
+            vec![blind_append, add_json("h", None, true)],
+        )],
+    );
+    let conflicted = conflict_without_commit(txn, &engine, &executor, &lookup, conflict_version)?;
+    assert_eq!(
+        detect_conflicts(
+            &conflicted,
+            conflicted.conflict.winners.commits(),
+            &executor
+        )?,
+        None
+    );
     Ok(())
 }

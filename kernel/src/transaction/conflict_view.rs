@@ -96,9 +96,19 @@ pub trait ConflictView: sealed::Sealed {
     fn txn(&self) -> &TxnFacts;
 }
 
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::ConflictedTransaction<super::UpdateTable, super::Declarative> {}
+pub(crate) mod sealed {
+    use crate::transaction::occ::WinnerFacts;
+
+    pub trait Sealed {
+        /// The facts of the winners, in ascending version order.
+        fn winner_facts(&self) -> &[WinnerFacts];
+    }
+
+    impl Sealed for super::ConflictedTransaction<super::UpdateTable, super::Declarative> {
+        fn winner_facts(&self) -> &[WinnerFacts] {
+            &self.conflict.winner_facts
+        }
+    }
 }
 
 impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
@@ -181,21 +191,23 @@ impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
 /// facts that T would commit with.
 #[derive(Debug)]
 pub struct TxnFacts {
-    snapshot_version: Version,
-    isolation_level: IsolationLevel,
-    operation: String,
-    txn_id: String,
-    commit_tags: HashMap<String, Option<String>>,
-    read_predicate: Option<PredicateRef>,
-    reads_whole_table: bool,
-    has_read_files: bool,
-    domain_changes: Vec<DomainChange>,
-    app_ids: Vec<String>,
-    changes_metadata: bool,
-    changes_protocol: bool,
-    data_change: bool,
-    rewrites_files: bool,
-    logical_partition_schema: SchemaRef,
+    pub(crate) snapshot_version: Version,
+    pub(crate) isolation_level: IsolationLevel,
+    pub(crate) operation: String,
+    pub(crate) txn_id: String,
+    pub(crate) commit_tags: HashMap<String, Option<String>>,
+    pub(crate) read_predicate: Option<PredicateRef>,
+    pub(crate) reads_whole_table: bool,
+    pub(crate) has_read_files: bool,
+    pub(crate) domain_changes: Vec<DomainChange>,
+    pub(crate) app_ids: Vec<String>,
+    pub(crate) changes_metadata: bool,
+    pub(crate) changes_protocol: bool,
+    pub(crate) data_change: bool,
+    pub(crate) rewrites_files: bool,
+    /// Whether T stages an added file.
+    pub(crate) stages_adds: bool,
+    pub(crate) logical_partition_schema: SchemaRef,
 }
 
 impl TxnFacts {
@@ -284,6 +296,11 @@ impl TxnFacts {
         self.rewrites_files
     }
 
+    /// Whether T stages an added file.
+    pub(crate) fn stages_adds(&self) -> bool {
+        self.stages_adds
+    }
+
     /// Whether T writes a top-level `checkpoint` action. T can't write a manifest commit, so this
     /// is always `false`.
     pub fn is_manifest_commit(&self) -> bool {
@@ -324,6 +341,7 @@ impl TxnFacts {
             changes_protocol: state.should_emit_protocol,
             data_change: state.data_change,
             rewrites_files: staged.has_removes() || staged.has_dv_inputs(),
+            stages_adds: staged.has_adds(),
             logical_partition_schema: logical_partition_schema(config)?,
         })
     }
@@ -332,8 +350,8 @@ impl TxnFacts {
 /// A domain metadata change of T. `configuration` is `None` for a removal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainChange {
-    domain: String,
-    configuration: Option<String>,
+    pub(crate) domain: String,
+    pub(crate) configuration: Option<String>,
 }
 
 impl DomainChange {
@@ -1631,9 +1649,9 @@ mod tests {
         }
     }
 
-    /// Writes version 1 of the table at `url`: version 0's metadata, with `delta.isolationLevel`
-    /// set to `value`, or removed when `value` is `None`.
-    fn write_isolation_level(url: &Url, value: Option<&str>) -> Result<()> {
+    /// Writes the metadata commit at `version` of the table at `url`: version 0's metadata, with
+    /// `delta.isolationLevel` set to `value`, or removed when `value` is `None`.
+    fn write_isolation_level(url: &Url, version: Version, value: Option<&str>) -> Result<()> {
         let mut metadata = commit_actions(url, 0, "metaData")?
             .into_iter()
             .next()
@@ -1647,7 +1665,7 @@ mod tests {
                 }
             }
         }
-        write_winners(url, &[(1, vec![json!({"metaData": metadata})])]);
+        write_winners(url, &[(version, vec![json!({"metaData": metadata})])]);
         Ok(())
     }
 
@@ -1873,7 +1891,7 @@ mod tests {
         #[case] expected: IsolationLevel,
     ) -> Result<()> {
         let (url, _dir) = create_test_table(&[])?;
-        write_isolation_level(&url, configured)?;
+        write_isolation_level(&url, 1, configured)?;
         let engine = SyncEngine::new();
         let executor = SyncPlanExecutor::default().get_scoped();
         let txn = declarative_append(&url, &engine)?;
@@ -1888,7 +1906,7 @@ mod tests {
     #[test]
     fn unknown_isolation_level_fails_the_conflict() -> Result<()> {
         let (url, _dir) = create_test_table(&[])?;
-        write_isolation_level(&url, Some("snapshotIsolationPlus"))?;
+        write_isolation_level(&url, 1, Some("snapshotIsolationPlus"))?;
         let engine = SyncEngine::new();
         let executor = SyncPlanExecutor::default().get_scoped();
         let txn = declarative_append(&url, &engine)?;
