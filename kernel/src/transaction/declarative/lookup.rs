@@ -44,7 +44,7 @@ use crate::{Engine, KernelError, KernelResult, Result};
 /// The column that counts the live adds of a staged file.
 const LIVE_ADDS_NAME: &str = "live_adds";
 /// The column that holds the parsed JSON stats of a live add.
-const PARSED_STATS_NAME: &str = "parsed_stats";
+pub(super) const PARSED_STATS_NAME: &str = "parsed_stats";
 /// The name of the lookup relation in the executor.
 const LOOKUP_RELATION_NAME: &str = "staged_file_lookup";
 
@@ -54,9 +54,12 @@ const LOOKUP_RELATION_NAME: &str = "staged_file_lookup";
 /// - `change`: the staged change, `remove`, `delete_rows` or `dv_update`.
 /// - `deleted`: the deleted rows of a `delete_rows` change, as the bytes of a DV `bitmapData`.
 /// - `fail_on_overlap`: whether a `delete_rows` change fails when it deletes a row that the file's
-///   current deletion vector already deletes. Always true.
-/// - `num_records`: the `numRecords` of the live add's JSON stats, or null when the stats have
-///   none.
+///   current deletion vector already deletes. Always true. The merge reads a NULL value as true.
+/// - `num_records`: the executor's parse of the live add's `stats.numRecords`, or null when the
+///   stats have none. The parse may coerce a value, for example `5.7` to 5 or `"10"` to 10, and one
+///   `stats` that fails to parse makes the column null in its whole batch. Nothing in the commit
+///   reads this column. The merge parses the `stats` of each row delete itself, so a removed
+///   file's malformed `stats` does not null the rows of the merge.
 /// - `new_deletion_vector`: the new deletion vector of a `dv_update` change.
 /// - `read_deletion_vector` and `read_size`: the deletion vector and the size of the file in its
 ///   `existing_data_files` row, for a `dv_update` change.

@@ -1296,6 +1296,9 @@ pub enum CommitFailureReason {
     /// A staged deletion vector update's file changed after the transaction read it, so the
     /// commit wrote nothing.
     CannotRebase,
+    /// A staged row delete is already deleted by the current deletion vector of its file, so the
+    /// commit wrote nothing.
+    Overlap,
 }
 
 /// A transaction commit did not succeed. `reason` names the cause, as a [`CommitFailureReason`].
@@ -2537,6 +2540,7 @@ mod tests {
     #[case::error("error", CommitFailureReason::Error)]
     #[case::file_gone("file_gone", CommitFailureReason::FileGone)]
     #[case::cannot_rebase("cannot_rebase", CommitFailureReason::CannotRebase)]
+    #[case::overlap("overlap", CommitFailureReason::Overlap)]
     #[case::unknown_defaults_to_error("totally_unknown", CommitFailureReason::Error)]
     fn record_str_failure_reason_flips_to_expected_reason(
         #[case] value: &str,
@@ -2614,6 +2618,7 @@ mod tests {
     #[case::error(CommitFailureReason::Error, "error")]
     #[case::file_gone(CommitFailureReason::FileGone, "file_gone")]
     #[case::cannot_rebase(CommitFailureReason::CannotRebase, "cannot_rebase")]
+    #[case::overlap(CommitFailureReason::Overlap, "overlap")]
     fn commit_failure_reason_serializes_to_wire_name_and_parses_back(
         #[case] reason: CommitFailureReason,
         #[case] wire: &str,

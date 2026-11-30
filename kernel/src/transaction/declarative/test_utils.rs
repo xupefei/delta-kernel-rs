@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
+use roaring::RoaringTreemap;
 use serde_json::Value;
 use tempfile::TempDir;
 use url::Url;
@@ -8,7 +9,9 @@ use url::Url;
 use super::commit::CommitOutcome;
 use super::lookup::STAGED_FILE_LOOKUP_SCHEMA;
 use super::precommit::StagedInputs;
-use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+use crate::actions::deletion_vector::{
+    DeletionVectorDescriptor, DeletionVectorStorageType, encode_bitmap_data,
+};
 use crate::actions::deletion_vector_writer::{DeletionVector, KernelDeletionVector};
 use crate::arrow::array::RecordBatch;
 use crate::arrow::compute::concat_batches;
@@ -692,6 +695,12 @@ impl Committer for ConflictCommitter {
     ) -> KernelResult<()> {
         Ok(())
     }
+}
+
+/// The `bitmapData` bytes of a bitmap of `positions`, as a binary scalar.
+pub(in crate::transaction) fn bitmap_scalar(positions: &[u64]) -> KernelResult<Scalar> {
+    let bitmap: RoaringTreemap = positions.iter().copied().collect();
+    Ok(Scalar::Binary(encode_bitmap_data(&bitmap)?))
 }
 
 /// Builds the conflict state of `txn` at `conflict_version`, with the conflict handling of

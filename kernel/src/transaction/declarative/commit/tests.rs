@@ -30,8 +30,8 @@ use crate::transaction::data_layout::DataLayout;
 use crate::transaction::declarative::test_utils::{
     ConflictCommitter, assert_no_version_written, commit_actions, create_test_table,
     create_test_table_with, declarative_append, declarative_append_with, dv_descriptor,
-    imperative_append, lookup_row_values, retain_lookup_relation, stage_add, stage_add_row,
-    stage_new_dv, stage_new_dv_batches, stage_removes, stage_scan_rows,
+    imperative_append, inline_dv, lookup_row_values, retain_lookup_relation, stage_add,
+    stage_add_row, stage_new_dv, stage_new_dv_batches, stage_removes, stage_scan_rows,
 };
 use crate::transaction::{
     CommitFailure, CommittedTransaction, DELETE_ROWS_SCHEMA, ExecutionMode, FILE_ID_SCHEMA, Reads,
@@ -3251,5 +3251,47 @@ fn row_delete_of_a_file_with_malformed_stats_fails_and_names_that_file() -> Resu
         "delete_rows_ref has no non-negative stats.numRecords for file b.parquet",
     );
     assert_eq!(table_files(&url)?, before);
+    Ok(())
+}
+
+/// Commits a deletion vector of `rows` for `a.parquet`, which the table of `dv_table_with_a_file`
+/// has.
+fn give_a_deletion_vector(url: &Url, rows: &[u64]) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let mut txn = declarative_append(url, &engine)?;
+    txn.ack_row_tracking_preservation();
+    txn.update_deletion_vectors_ref(
+        stage_new_dv(&executor, "a.parquet", &inline_dv(rows)?)?,
+        stage_scan_rows(&executor, &engine, &snapshot)?,
+    );
+    txn.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    Ok(())
+}
+
+#[test]
+fn overlapping_row_delete_fails_with_overlap_and_writes_nothing() -> Result<()> {
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let (url, _dir) = dv_table_with_a_file(Some(10))?;
+    give_a_deletion_vector(&url, &[2])?;
+    let files = table_files(&url)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.delete_rows_ref(stage_deleted_rows(&executor, "a.parquet", &[2, 5])?);
+
+    assert!(matches!(
+        txn.commit_declarative(&engine, &executor)?,
+        CommitResult::Failed(CommitFailure::Overlap { file_id }) if file_id == "a.parquet"
+    ));
+    assert_eq!(table_files(&url)?, files);
+    assert_no_version_written(&url, 3)?;
+    assert_eq!(
+        commit_failure_reasons(&reporter),
+        vec![CommitFailureReason::Overlap]
+    );
     Ok(())
 }

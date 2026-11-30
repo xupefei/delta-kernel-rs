@@ -1,5 +1,6 @@
 mod commit;
 mod conflict;
+mod dv_merge;
 pub(crate) mod lookup;
 mod precommit;
 #[cfg(test)]
@@ -337,8 +338,13 @@ impl Transaction<UpdateTable, Declarative> {
     /// one row per file, with the rows that this transaction deletes from it. Leave out the rows
     /// that the file's deletion vector already deletes. The relation must remain available in the
     /// executor passed to [`commit_declarative`](Self::commit_declarative) until commit completes.
-    /// Staging does not execute the relation or validate its rows. A commit with a staged row
-    /// delete that passes the file checks returns `Unsupported`.
+    /// Staging does not execute the relation or validate its rows.
+    ///
+    /// If the current deletion vector of a file already deletes a row of `rows`, the commit returns
+    /// [`CommitResult::Failed`] with
+    /// [`CommitFailure::Overlap`](crate::transaction::CommitFailure::Overlap), and nothing is
+    /// written. A row delete that passes the checks returns `Unsupported`, because the commit does
+    /// not write the merged deletion vector.
     pub fn delete_rows_ref(&mut self, rows: RelationRef) {
         self.staged_data_changes.row_deletes.push(rows);
     }

@@ -512,6 +512,7 @@ void print_metric(MetricEvent event) {
     case CommitFailureReasonError: printf(" Error,\n"); break;
     case CommitFailureReasonFileGone: printf(" File gone,\n"); break;
     case CommitFailureReasonCannotRebase: printf(" Cannot rebase,\n"); break;
+    case CommitFailureReasonOverlap: printf(" Overlap,\n"); break;
     }
     PM_END;
     return;

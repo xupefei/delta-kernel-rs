@@ -1050,6 +1050,9 @@ pub enum CommitFailure {
     /// deletion vector identity (`storageType`, `pathOrInlineDv` and `offset`) or its size differs
     /// from the one in its `existing_data_files` row.
     CannotRebase { file_id: String },
+    /// A row that `delete_rows_ref` stages for a file is already deleted by the file's current
+    /// deletion vector.
+    Overlap { file_id: String },
 }
 
 impl From<&CommitFailure> for CommitFailureReason {
@@ -1057,6 +1060,7 @@ impl From<&CommitFailure> for CommitFailureReason {
         match failure {
             CommitFailure::FileGone { .. } => CommitFailureReason::FileGone,
             CommitFailure::CannotRebase { .. } => CommitFailureReason::CannotRebase,
+            CommitFailure::Overlap { .. } => CommitFailureReason::Overlap,
         }
     }
 }

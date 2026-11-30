@@ -422,7 +422,8 @@ impl MetricsReporter for CountingReporter {
                 CommitFailureReason::RetryableIo => self.commit_retryable_failures.inc(),
                 CommitFailureReason::Error
                 | CommitFailureReason::FileGone
-                | CommitFailureReason::CannotRebase => self.commit_errors.inc(),
+                | CommitFailureReason::CannotRebase
+                | CommitFailureReason::Overlap => self.commit_errors.inc(),
             },
             // Intentionally not tracked. Add counters if needed.
             MetricEvent::ProtocolMetadataLoadSuccess(_)

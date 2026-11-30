@@ -64,6 +64,7 @@ pub enum CommitFailureReason {
     Error,
     FileGone,
     CannotRebase,
+    Overlap,
 }
 
 impl From<kernel::CommitFailureReason> for CommitFailureReason {
@@ -74,6 +75,7 @@ impl From<kernel::CommitFailureReason> for CommitFailureReason {
             kernel::CommitFailureReason::Error => Self::Error,
             kernel::CommitFailureReason::FileGone => Self::FileGone,
             kernel::CommitFailureReason::CannotRebase => Self::CannotRebase,
+            kernel::CommitFailureReason::Overlap => Self::Overlap,
         }
     }
 }

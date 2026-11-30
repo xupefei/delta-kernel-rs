@@ -5,6 +5,7 @@ use delta_kernel_derive::{ToSchema, TryFromStructData};
 use tracing::instrument;
 
 use super::conflict::{is_io_error, retryable_after_io};
+use super::dv_merge::{DvMergeOutcome, merge_row_deletes};
 use super::lookup::{
     NON_SCAN_LOOKUP_COLUMNS, check_dv_update_rows, check_lookup, check_row_delete_files,
     retain_lookup,
@@ -43,7 +44,7 @@ use crate::transaction::file_actions::{
 };
 use crate::transaction::imperative::write_validation::RowTrackingEnablement;
 use crate::transaction::{
-    ADD_FILE_CLUSTERING_PROVIDER_FIELD, ADD_FILE_TAGS_FIELD, NonfileCommitActions,
+    ADD_FILE_CLUSTERING_PROVIDER_FIELD, ADD_FILE_TAGS_FIELD, CommitFailure, NonfileCommitActions,
     RetryableTransaction, mandatory_add_file_schema,
 };
 use crate::utils::require;
@@ -102,14 +103,15 @@ impl Transaction<UpdateTable, Declarative> {
     ///
     /// Before it writes anything, Kernel checks each staged file against the read snapshot of the
     /// transaction. A staged file with no live add in that snapshot returns
-    /// [`CommitResult::Failed`] with
-    /// [`CommitFailure::FileGone`](crate::transaction::CommitFailure::FileGone), and nothing is
-    /// written. A staged deletion vector update returns
-    /// [`CommitFailure::CannotRebase`](crate::transaction::CommitFailure::CannotRebase), and
-    /// nothing is written, when the deletion vector identity (`storageType`, `pathOrInlineDv` and
-    /// `offset`) or the file size differs from its `existing_data_files` row. Kernel does not check
+    /// [`CommitResult::Failed`] with [`CommitFailure::FileGone`], and nothing is written. A staged
+    /// deletion vector update returns [`CommitFailure::CannotRebase`], and nothing is written, when
+    /// the deletion vector identity (`storageType`, `pathOrInlineDv` and `offset`) or the file size
+    /// differs from its `existing_data_files` row. Kernel does not check
     /// the commits of other writers before it writes. It finds a conflict only when the committer
     /// rejects the version.
+    ///
+    /// If the current deletion vector of a file already deletes a staged row, the commit returns
+    /// [`CommitResult::Failed`] with [`CommitFailure::Overlap`], and nothing is written.
     ///
     /// The commit returns [`KernelError::Unsupported`], before it writes, if the transaction stages
     /// connector commit info or a manifest write, or a deletion vector update or a row delete on a
@@ -117,8 +119,8 @@ impl Transaction<UpdateTable, Declarative> {
     /// file of each deletion vector update and of each row delete: the file needs a non-negative
     /// `numRecords`, and with row tracking it needs valid row IDs. A deletion vector update also
     /// needs a new deletion vector that differs from the current one. A row delete that passes
-    /// these checks returns [`KernelError::Unsupported`], and nothing is written, because the
-    /// commit does not merge row deletes.
+    /// these checks and finds no overlap returns [`KernelError::Unsupported`], and nothing is
+    /// written, because the commit does not write the merged deletion vector.
     ///
     /// A blind append returns [`KernelError::InvalidTransactionState`], before it writes, if its
     /// staged reads set a predicate, files or `whole_table`, as
@@ -172,7 +174,11 @@ impl Transaction<UpdateTable, Declarative> {
         if let Some(lookup) = &lookup {
             self.validate_lookup_removes(executor, lookup)?;
             self.validate_lookup_dv_updates(executor, lookup)?;
-            self.validate_lookup_row_deletes(executor, lookup)?;
+            if let Some(failure) = self.merge_staged_row_deletes(executor, lookup)? {
+                let reason = CommitFailureReason::from(&failure);
+                tracing::Span::current().record("failure_reason", reason.as_ref());
+                return Ok(CommitResult::Failed(failure));
+            }
         }
 
         // === Action generation ===
@@ -344,20 +350,26 @@ impl Transaction<UpdateTable, Declarative> {
         check_dv_update_rows(executor, lookup, self.row_tracking_enablement())
     }
 
-    /// Checks the file of each staged row delete of the lookup. A row delete that passes the checks
-    /// returns `Unsupported`, because the commit does not merge row deletes.
-    fn validate_lookup_row_deletes(
+    /// Checks the file of each staged row delete, and merges the staged row deletes. Returns the
+    /// overlap failure of a row that the file's deletion vector already deletes. A merge that finds
+    /// no overlap returns `Unsupported`, because the commit does not write the merged deletion
+    /// vector.
+    fn merge_staged_row_deletes(
         &self,
         executor: &dyn ScopedPlanExecutor,
         lookup: &RelationRef,
-    ) -> KernelResult<()> {
+    ) -> KernelResult<Option<CommitFailure>> {
         if self.staged_data_changes.row_deletes.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         check_row_delete_files(executor, lookup, self.row_tracking_enablement())?;
-        Err(KernelError::unsupported(
-            "commit_declarative does not support delete_rows_ref",
-        ))
+        let table_root = self.state.effective_table_config.table_root();
+        match merge_row_deletes(executor, lookup, table_root)? {
+            DvMergeOutcome::Overlap { file_id } => Ok(Some(CommitFailure::Overlap { file_id })),
+            DvMergeOutcome::Merged => Err(KernelError::unsupported(
+                "commit_declarative does not write the merged deletion vector of delete_rows_ref",
+            )),
+        }
     }
 
     /// Retains the removes of the commit, one per staged remove. Each remove is the current
