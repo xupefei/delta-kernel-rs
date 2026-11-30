@@ -3,6 +3,7 @@ mod conflict;
 mod dv_merge;
 pub(crate) mod lookup;
 mod precommit;
+pub(super) mod rebase_state;
 #[cfg(test)]
 mod scenario_tests;
 #[cfg(test)]

@@ -710,6 +710,17 @@ impl Committer for ConflictCommitter {
     }
 }
 
+/// Asserts that `txn` stages no change and no reads, and has no retry fingerprint.
+pub(in crate::transaction) fn assert_nothing_staged(txn: &Transaction<UpdateTable, Declarative>) {
+    let staged = &txn.staged_data_changes;
+    assert!(staged.add_files.is_empty());
+    assert!(staged.remove_files.is_empty());
+    assert!(staged.row_deletes.is_empty());
+    assert!(staged.dv_updates.is_empty());
+    assert!(staged.reads.is_none());
+    assert!(staged.retry_fingerprint.is_none());
+}
+
 /// The `bitmapData` bytes of a bitmap of `positions`, as a binary scalar.
 pub(in crate::transaction) fn bitmap_scalar(positions: &[u64]) -> KernelResult<Scalar> {
     let bitmap: RoaringTreemap = positions.iter().copied().collect();

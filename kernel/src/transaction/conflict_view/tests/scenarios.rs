@@ -23,8 +23,8 @@ use crate::schema::schema_ref;
 use crate::transaction::FILE_ID_SCHEMA;
 use crate::transaction::conflict_view::test_utils::{changed_rows_of_file, execute_batches, longs};
 use crate::transaction::declarative::test_utils::{
-    create_test_table, declarative_append, stage_add, stage_deleted_rows, stage_new_dv,
-    stage_removes, stage_scan_rows,
+    assert_nothing_staged, create_test_table, declarative_append, deleted_rows, stage_add,
+    stage_deleted_rows, stage_new_dv, stage_removes, stage_scan_rows,
 };
 use crate::transaction::occ::view_checks::read_delete;
 use crate::transaction::occ::{Conflict, ConflictKind, OccCheck, WinnerRule, base_occ};
@@ -765,5 +765,38 @@ fn read_files_of_a_scan_with_no_file_are_empty() -> Result<()> {
 
     let read_files = conflicted.txn_read_files(&executor)?;
     assert_eq!(file_ids(&executor, read_files)?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn rebase_starts_on_the_latest_snapshot_with_the_settings_and_nothing_staged() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let stale = stage_t(&url, &engine, &executor, false)?;
+    let operation = stale.state.operation.clone();
+    let txn_id = stale.state.txn_id.clone();
+    let commit_timestamp = stale.state.commit_timestamp;
+    write_winners(&url, &scenario_spec(Scenario::DeletesInTwoFiles)?.winners);
+    let conflicted = into_conflicted(stale.commit_declarative(&engine, &executor)?)?;
+
+    let mut rebased = conflicted.get_rebaseable()?;
+    assert_eq!(rebased.state.read_snapshot()?.version(), 4);
+    assert_eq!(rebased.state.operation, operation);
+    assert_eq!(rebased.state.engine_info, "test-engine");
+    assert!(rebased.state.data_change);
+    assert_eq!(rebased.state.txn_id, txn_id);
+    assert_eq!(rebased.state.commit_timestamp, commit_timestamp);
+    assert_nothing_staged(&rebased);
+
+    // The rebased transaction stages nothing, so the deletions of the winners stay as they are.
+    let stats_schema = rebased.stats_schema()?;
+    rebased.add_files_ref(stage_add(&executor, &stats_schema, "h", 10, Some(10))?);
+    let committed = rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    assert_eq!(committed.commit_version(), 5);
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 3, 8]);
+    assert_eq!(deleted_rows(&url, &engine, "g")?, vec![0]);
     Ok(())
 }

@@ -7,6 +7,9 @@
 //! newer snapshot is a new transaction, with a new `txnId`. Some scenarios build a new transaction
 //! that stages the relations of an earlier one.
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
 use ::test_utils::add_commit;
 use futures::executor::block_on;
 use rstest::rstest;
@@ -15,25 +18,32 @@ use tempfile::TempDir;
 use url::Url;
 
 use super::test_utils::{
-    assert_no_version_written, commit_actions, create_test_table, create_test_table_with,
-    declarative_append, declarative_append_with, deleted_rows, imperative_append, inline_dv,
-    removes_ref, stage_add, stage_deleted_rows, stage_new_dv, stage_scan_rows,
+    ConflictCommitter, assert_no_version_written, assert_nothing_staged, commit_actions,
+    create_test_table, create_test_table_with, declarative_append, declarative_append_with,
+    deleted_rows, imperative_append, inline_dv, removes_ref, stage_add, stage_deleted_rows,
+    stage_new_dv, stage_scan_rows,
 };
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
 };
+use crate::engine::DelegatingEngine;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
+use crate::expressions::column_name;
 use crate::object_store::local::LocalFileSystem;
-use crate::plans::RelationRef;
+use crate::plans::ir::nodes::Operator;
+use crate::plans::{Operation, PlanExecutor, PlanResult, RelationRef};
 use crate::schema::schema_ref;
 use crate::snapshot::Snapshot;
 use crate::transaction::data_layout::DataLayout;
-use crate::transaction::{CommitFailure, CommitResult, Declarative, Transaction, UpdateTable};
+use crate::transaction::{
+    CommitFailure, CommitResult, Declarative, Transaction, UpdateTable, UpdateTableOperation,
+};
 use crate::unit_test_utils::{assert_result_error_with_message, copy_test_table};
 use crate::{
-    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result, Version,
+    Engine, Error, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result,
+    Version,
 };
 
 /// A committer that implements only `commit`. Its declarative commits use the trait's default
@@ -616,5 +626,373 @@ fn row_delete_of_a_file_that_a_winner_changed_commits_on_the_rebuilt_transaction
         .unwrap_committed();
 
     assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 3, 5, 7]);
+    Ok(())
+}
+
+/// The in-commit timestamp of the snapshot at `version` of the table at `url`.
+fn in_commit_timestamp(url: &Url, engine: &SyncEngine, version: Version) -> Result<i64> {
+    let snapshot = Snapshot::builder_for(url.clone())
+        .at_version(version)
+        .build(engine)?;
+    snapshot
+        .reader()
+        .get_in_commit_timestamp(engine)?
+        .ok_or_else(|| {
+            KernelError::generic(format!("Commit {version} has no in-commit timestamp")).into()
+        })
+}
+
+/// Commits a winner at `version` that sets the clustering columns to `columns`.
+fn commit_clustering_winner(url: &Url, version: Version, columns: &[&str]) -> Result<()> {
+    let configuration = json!({"clusteringColumns": [columns], "domainName": "delta.clustering"});
+    let body = json!({"domainMetadata": {
+        "domain": "delta.clustering",
+        "configuration": configuration.to_string(),
+        "removed": false,
+    }});
+    let store = LocalFileSystem::new();
+    block_on(add_commit(url.as_str(), &store, version, body.to_string()))
+        .map_err(|e| KernelError::generic(e.to_string()))?;
+    Ok(())
+}
+
+/// Fails each scan of the commit file of version 1 with an IO error. The commit reads the winner
+/// facts through the executor that it receives, so only the engine's plan executor, which the
+/// latest snapshot build uses, reads this file.
+struct FailVersionOneScan {
+    inner: Arc<dyn PlanExecutor>,
+}
+
+impl PlanExecutor for FailVersionOneScan {
+    fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
+        let scans_version_one = matches!(
+            &op,
+            Operation::QueryPlan(plan) if plan.nodes.iter().any(|node| matches!(
+                &node.op,
+                Operator::ScanJson(scan) if scan.files.iter().any(|file| {
+                    file.meta.location.path().ends_with("00000000000000000001.json")
+                })
+            ))
+        );
+        if scans_version_one {
+            return Err(KernelError::IOError(std::io::Error::other(
+                "simulated IO error building the latest snapshot",
+            )));
+        }
+        self.inner.execute_op(op)
+    }
+}
+
+/// An IO error while the latest snapshot builds makes the commit return `Retryable`.
+#[test]
+fn commit_returns_retryable_when_the_latest_snapshot_fails_to_build() -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut stale = declarative_append(&url, &engine)?;
+    let stats_schema = stale.stats_schema()?;
+    stale.add_files_ref(stage_add(&executor, &stats_schema, "a", 10, Some(10))?);
+    let mut winner = declarative_append(&url, &engine)?;
+    let winner_stats = winner.stats_schema()?;
+    winner.add_files_ref(stage_add(&executor, &winner_stats, "w", 10, Some(10))?);
+    winner
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let failing = DelegatingEngine::new(Arc::new(SyncEngine::new())).with_plan_executor(Arc::new(
+        FailVersionOneScan {
+            inner: Arc::new(SyncPlanExecutor::default().get_scoped()),
+        },
+    ));
+    let result = stale.commit_declarative(&failing, &executor)?;
+    assert!(
+        matches!(result, CommitResult::Retryable(_)),
+        "Expected Retryable, got another CommitResult variant"
+    );
+    Ok(())
+}
+
+/// Rebases a row delete of rows 5 and 7 of `f` over a winner that changes the deletion vector of
+/// `f` to {2, 3}. The first attempt of the rebased transaction lands at version 4, and then reports
+/// an IO error. Returns the transaction to retry, and its `txnId`.
+fn rebased_attempt_that_lands_then_fails(
+    url: &Url,
+    engine: &SyncEngine,
+    executor: &ScopedSyncPlanExecutor,
+) -> Result<(Transaction<UpdateTable, Declarative>, String)> {
+    let committer = ConflictCommitter::new(false, false);
+    let armed = committer.io_error_after_write.clone();
+    let mut stale = declarative_append_with(url, engine, Box::new(committer))?;
+    stale.ack_row_tracking_preservation();
+    stale.delete_rows_ref(stage_deleted_rows(executor, "f", &[5, 7])?);
+    let txn_id = stale.state.txn_id.clone();
+    commit_f_deletion_vector(url, engine, executor, &[2, 3])?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(engine, executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    let mut rebased = conflicted.get_rebaseable()?;
+    rebased.delete_rows_ref(stage_deleted_rows(executor, "f", &[5, 7])?);
+    armed.store(true, Ordering::SeqCst);
+    let CommitResult::Retryable(retryable) = rebased.commit_declarative(engine, executor)? else {
+        return Err(KernelError::generic("Expected a retryable commit").into());
+    };
+    Ok((retryable.transaction, txn_id))
+}
+
+/// The retry finds its `txnId` in the winner, so it returns `Committed` and writes nothing else.
+#[test]
+fn rebased_retry_after_a_landed_attempt_is_committed_once() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let (retry, txn_id) = rebased_attempt_that_lands_then_fails(&url, &engine, &executor)?;
+
+    let committed = retry
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(committed.commit_version(), 4);
+    assert_eq!(commit_actions(&url, 4, "commitInfo")?[0]["txnId"], txn_id);
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 3, 5, 7]);
+    assert_no_version_written(&url, 5)
+}
+
+#[test]
+fn rebased_retry_with_changed_staging_fails_before_any_write() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let (mut retry, _) = rebased_attempt_that_lands_then_fails(&url, &engine, &executor)?;
+    retry.delete_rows_ref(stage_deleted_rows(&executor, "f", &[9])?);
+
+    let result = retry.commit_declarative(&engine, &executor);
+
+    assert!(
+        matches!(
+            &result,
+            Err(Error::Kernel(KernelError::InvalidTransactionState(_)))
+        ),
+        "Expected InvalidTransactionState, got {result:?}"
+    );
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 3, 5, 7]);
+    assert_no_version_written(&url, 5)
+}
+
+#[test]
+fn rebased_blind_append_commits_as_a_blind_append() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let mut stale = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_blind_append()
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let stats_schema = stale.stats_schema()?;
+    stale.add_files_ref(stage_add(&executor, &stats_schema, "t", 10, Some(3))?);
+    commit_f_deletion_vector(&url, &engine, &executor, &[2, 3])?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    let mut rebased = conflicted.get_rebaseable()?;
+    let stats_schema = rebased.stats_schema()?;
+    rebased.add_files_ref(stage_add(&executor, &stats_schema, "t", 10, Some(3))?);
+    rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(
+        commit_actions(&url, 4, "commitInfo")?[0]["isBlindAppend"],
+        true
+    );
+    Ok(())
+}
+
+/// A winner needs a reader feature that Kernel does not support, so Kernel can't build the latest
+/// snapshot. The commit still returns the conflict with its winners, and `get_rebaseable` returns
+/// the error of the latest snapshot.
+#[test]
+fn rebase_over_a_winner_with_an_unsupported_reader_feature_fails() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let stale = stage_row_deletes_of_f(&url, &engine, &executor)?;
+    let mut protocol = commit_actions(&url, 0, "protocol")?
+        .into_iter()
+        .next()
+        .ok_or_else(|| KernelError::generic("Version 0 has no protocol"))?;
+    for features in ["readerFeatures", "writerFeatures"] {
+        protocol[features]
+            .as_array_mut()
+            .ok_or_else(|| KernelError::generic(format!("The protocol has no {features}")))?
+            .push(json!("futureReaderFeature"));
+    }
+    let store = LocalFileSystem::new();
+    block_on(add_commit(
+        url.as_str(),
+        &store,
+        3,
+        json!({ "protocol": protocol }).to_string(),
+    ))
+    .map_err(|e| KernelError::generic(e.to_string()))?;
+
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+    let winners: Vec<Version> = conflicted
+        .winning_commits()
+        .commits()
+        .iter()
+        .map(|winner| winner.version)
+        .collect();
+    assert_eq!(winners, vec![3]);
+    let Err(error) = conflicted.get_rebaseable() else {
+        return Err(KernelError::generic("Expected the rebase to fail").into());
+    };
+    assert!(
+        matches!(error, Error::Kernel(KernelError::Unsupported(_))),
+        "Unexpected error: {error}"
+    );
+    Ok(())
+}
+
+/// The rebased add gets row IDs above the high-water mark that the winner moves. The winner adds
+/// `w` of 5 rows, with row IDs 10 to 14, so the rebased add starts at 15.
+#[test]
+fn rebased_add_gets_row_ids_above_the_winner() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let mut stale = declarative_append(&url, &engine)?;
+    stale.ack_row_tracking_preservation();
+    let stats_schema = stale.stats_schema()?;
+    stale.add_files_ref(stage_add(&executor, &stats_schema, "t", 10, Some(3))?);
+
+    let mut winner = declarative_append(&url, &engine)?;
+    let winner_stats = winner.stats_schema()?;
+    winner.add_files_ref(stage_add(&executor, &winner_stats, "w", 10, Some(5))?);
+    winner
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+    let mut rebased = conflicted.get_rebaseable()?;
+    let stats_schema = rebased.stats_schema()?;
+    rebased.add_files_ref(stage_add(&executor, &stats_schema, "t", 10, Some(3))?);
+    rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(add_of(&url, 3, "w")?["baseRowId"], 10);
+    assert_eq!(add_of(&url, 4, "t")?["baseRowId"], 15);
+    Ok(())
+}
+
+#[test]
+fn rebased_commit_has_an_in_commit_timestamp_above_the_winner() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table_with(
+        &[("delta.enableInCommitTimestamps", "true")],
+        &engine,
+        &executor,
+    )?;
+    let stale = stage_row_deletes_of_f(&url, &engine, &executor)?;
+    commit_f_deletion_vector(&url, &engine, &executor, &[2, 3])?;
+    let winner_timestamp = in_commit_timestamp(&url, &engine, 3)?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    let mut rebased = conflicted.get_rebaseable()?;
+    rebased.delete_rows_ref(stage_deleted_rows(&executor, "f", &[5, 7])?);
+    rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert!(in_commit_timestamp(&url, &engine, 4)? > winner_timestamp);
+    Ok(())
+}
+
+#[test]
+fn rebase_drops_the_non_file_changes() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let stale = stage_row_deletes_of_f(&url, &engine, &executor)?
+        .with_domain_metadata("test.domain".to_string(), "{}".to_string())
+        .with_domain_metadata_removed("test.removed".to_string())
+        .with_transaction_id("test-app".to_string(), 7)
+        .with_operation_metrics([("numDeletedRows", Some("2"))]);
+    commit_f_deletion_vector(&url, &engine, &executor, &[2, 3])?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    let rebased = conflicted.get_rebaseable()?;
+    assert!(rebased.state.user_domain_metadata_additions.is_empty());
+    assert!(rebased.state.user_domain_removals.is_empty());
+    assert!(rebased.state.set_transactions.is_empty());
+    assert!(rebased.state.operation_metrics.is_none());
+    assert_nothing_staged(&rebased);
+    Ok(())
+}
+
+#[test]
+fn rebase_rejects_a_transaction_that_changes_table_properties() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let mut stale = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_table_properties_added([("delta.checkpointInterval", "5")])
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    stale.ack_row_tracking_preservation();
+    stale.delete_rows_ref(stage_deleted_rows(&executor, "f", &[5, 7])?);
+    commit_f_deletion_vector(&url, &engine, &executor, &[2, 3])?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    let Err(error) = conflicted.get_rebaseable() else {
+        return Err(KernelError::generic("Expected the rebase to fail").into());
+    };
+    assert!(
+        matches!(error, Error::Kernel(KernelError::Unsupported(_))),
+        "Unexpected error: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn rebase_reads_the_clustering_columns_of_the_latest_snapshot() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = create_test_table_with(
+        schema_ref! { nullable "id": LONG, nullable "tag": STRING },
+        DataLayout::clustered(["id"]),
+        &[],
+    )?;
+    let stale = declarative_append(&url, &engine)?
+        .with_domain_metadata("test.domain".to_string(), "{}".to_string());
+    let before = stale.state.physical_clustering_columns.clone();
+    assert_eq!(before, Some(vec![column_name!("id")]));
+    commit_clustering_winner(&url, 1, &["tag"])?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    let rebased = conflicted.get_rebaseable()?;
+    assert_eq!(
+        rebased.state.physical_clustering_columns,
+        Some(vec![column_name!("tag")])
+    );
     Ok(())
 }
