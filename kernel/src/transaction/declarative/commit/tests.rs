@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::executor::block_on;
+use roaring::RoaringTreemap;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -10,6 +11,7 @@ use test_utils::add_commit;
 use url::Url;
 
 use super::*;
+use crate::actions::deletion_vector::encode_bitmap_data;
 use crate::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
 };
@@ -3152,5 +3154,102 @@ fn dv_update_rows_are_checked_in_every_batch(
             assert_no_version_written(&url, 2)?;
         }
     }
+    Ok(())
+}
+
+/// Stages a `delete_rows_ref` relation of one row: the positions `rows` of `file_id`.
+fn stage_deleted_rows(
+    executor: &dyn ScopedPlanExecutor,
+    file_id: &str,
+    rows: &[u64],
+) -> KernelResult<RelationRef> {
+    let bitmap: RoaringTreemap = rows.iter().copied().collect();
+    let deleted = Scalar::Binary(encode_bitmap_data(&bitmap)?);
+    let plan = PlanBuilder::values(
+        DELETE_ROWS_SCHEMA.clone(),
+        vec![vec![file_id.into(), deleted]],
+    )?
+    .build()?;
+    executor.execute_and_retain("deletes", plan)
+}
+
+/// The paths of the files under the root of the table at `url`, relative to the root, sorted.
+fn table_files(url: &Url) -> Result<Vec<String>> {
+    let root = url
+        .to_file_path()
+        .map_err(|_| KernelError::generic("Table URL is not a file URL"))?;
+    let mut files = Vec::new();
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(KernelError::from)? {
+            let path = entry.map_err(KernelError::from)?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let relative = path
+                    .strip_prefix(&root)
+                    .map_err(|e| KernelError::generic(e.to_string()))?;
+                files.push(relative.to_string_lossy().into_owned());
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// A table with deletion vectors and the table properties `extra`. Version 1 adds `a.parquet`,
+/// with 10 records, and `b.parquet`, with the stats text `b_stats`. Neither add has row IDs.
+fn dv_table_with_two_files(extra: &[(&str, &str)], b_stats: &str) -> Result<(Url, TempDir)> {
+    let mut properties = vec![("delta.enableDeletionVectors", "true")];
+    properties.extend_from_slice(extra);
+    let (url, dir) = create_test_table(&properties)?;
+    let a = add_action_json("a.parquet", r#"{"numRecords":10}"#)?;
+    let b = add_action_json("b.parquet", b_stats)?;
+    write_commit(&url, 1, &[a.as_str(), b.as_str()])?;
+    Ok((url, dir))
+}
+
+#[test]
+fn row_delete_of_a_file_without_row_ids_fails_before_any_write() -> Result<()> {
+    let (url, _dir) = dv_table_with_two_files(
+        &[("delta.enableRowTracking", "true")],
+        r#"{"numRecords":10}"#,
+    )?;
+    let before = table_files(&url)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.ack_row_tracking_preservation();
+    txn.delete_rows_ref(stage_deleted_rows(&executor, "a.parquet", &[5])?);
+
+    let result = txn.commit_declarative(&engine, &executor);
+    assert!(
+        matches!(
+            &result,
+            Err(crate::Error::Kernel(KernelError::MissingData(message)))
+                if message.contains("baseRowId")
+        ),
+        "Expected MissingData, got {result:?}"
+    );
+    assert_eq!(table_files(&url)?, before);
+    Ok(())
+}
+
+#[test]
+fn row_delete_of_a_file_with_malformed_stats_fails_and_names_that_file() -> Result<()> {
+    let (url, _dir) = dv_table_with_two_files(&[], r#"{"numRecords":10"#)?;
+    let before = table_files(&url)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    // The lookup holds both files in one batch, so their stats are parsed together.
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.delete_rows_ref(stage_deleted_rows(&executor, "a.parquet", &[5])?);
+    txn.delete_rows_ref(stage_deleted_rows(&executor, "b.parquet", &[5])?);
+
+    assert_result_error_with_message(
+        txn.commit_declarative(&engine, &executor),
+        "delete_rows_ref has no non-negative stats.numRecords for file b.parquet",
+    );
+    assert_eq!(table_files(&url)?, before);
     Ok(())
 }

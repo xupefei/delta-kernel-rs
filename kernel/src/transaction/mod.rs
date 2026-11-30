@@ -1042,9 +1042,9 @@ pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CommitFailure {
-    /// A file that `remove_files_ref` or `update_deletion_vectors_ref` stages has no live add in
-    /// the read snapshot of the transaction. For example, the transaction was built after another
-    /// writer removed the file.
+    /// A file that `remove_files_ref`, `delete_rows_ref` or `update_deletion_vectors_ref` stages
+    /// has no live add in the read snapshot of the transaction. For example, the transaction was
+    /// built after another writer removed the file.
     FileGone { file_id: String },
     /// A file that `update_deletion_vectors_ref` stages changed after the transaction read it. Its
     /// deletion vector identity (`storageType`, `pathOrInlineDv` and `offset`) or its size differs

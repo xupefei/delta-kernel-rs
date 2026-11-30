@@ -338,7 +338,7 @@ impl Transaction<UpdateTable, Declarative> {
     /// that the file's deletion vector already deletes. The relation must remain available in the
     /// executor passed to [`commit_declarative`](Self::commit_declarative) until commit completes.
     /// Staging does not execute the relation or validate its rows. A commit with a staged row
-    /// delete returns `Unsupported`.
+    /// delete that passes the file checks returns `Unsupported`.
     pub fn delete_rows_ref(&mut self, rows: RelationRef) {
         self.staged_data_changes.row_deletes.push(rows);
     }

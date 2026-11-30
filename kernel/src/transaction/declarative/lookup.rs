@@ -16,7 +16,7 @@ use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::{
     DELETE_ROWS_CHANGE, DV_UPDATE_CHANGE, FILE_ID_NAME, FILE_ID_SCHEMA, REMOVE_CHANGE,
-    visit_plan_batches,
+    staging_call, visit_plan_batches,
 };
 use crate::actions::NUM_RECORDS;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
@@ -176,6 +176,49 @@ pub(super) fn check_dv_update_rows(
     lookup: &RelationRef,
     row_tracking: RowTrackingEnablement,
 ) -> KernelResult<()> {
+    let checks = FileRowChecks {
+        change: DV_UPDATE_CHANGE,
+        file_facts: Some(row_tracking),
+        new_deletion_vector: true,
+    };
+    check_file_rows(executor, lookup, checks)
+}
+
+/// Checks the file of each staged row delete of the lookup, before the merge reads or writes a
+/// deletion vector. Returns an error when the file has no non-negative `numRecords`, and with row
+/// tracking when the file has no valid row IDs, as [`check_dv_update_rows`] does.
+pub(super) fn check_row_delete_files(
+    executor: &dyn ScopedPlanExecutor,
+    lookup: &RelationRef,
+    row_tracking: RowTrackingEnablement,
+) -> KernelResult<()> {
+    let checks = FileRowChecks {
+        change: DELETE_ROWS_CHANGE,
+        file_facts: Some(row_tracking),
+        new_deletion_vector: false,
+    };
+    check_file_rows(executor, lookup, checks)
+}
+
+/// The checks that [`check_file_rows`] runs on the lookup rows of one staged change.
+#[derive(Clone, Copy)]
+struct FileRowChecks {
+    /// The `change` of the checked rows.
+    change: &'static str,
+    /// Check that the file has a non-negative `numRecords` and, when row tracking is enabled,
+    /// valid row IDs. These checks read only the lookup row. `None` skips them.
+    file_facts: Option<RowTrackingEnablement>,
+    /// Check that the new deletion vector differs from the current one.
+    new_deletion_vector: bool,
+}
+
+/// Runs `checks` on each lookup row of `checks.change`, and stops at the first row that fails.
+/// The batches are checked one at a time, so the rows are not held in memory.
+fn check_file_rows(
+    executor: &dyn ScopedPlanExecutor,
+    lookup: &RelationRef,
+    checks: FileRowChecks,
+) -> KernelResult<()> {
     let differs = |field: &str| {
         Predicate::distinct(
             Expression::column(["deletionVector", field]),
@@ -184,7 +227,7 @@ pub(super) fn check_dv_update_rows(
     };
     let changed = Predicate::or_from(["storageType", "pathOrInlineDv", "offset"].map(differs));
     let plan = PlanBuilder::relation_source(lookup.clone())
-        .filter(Predicate::eq(col!("change"), lit(DV_UPDATE_CHANGE)))?
+        .filter(Predicate::eq(col!("change"), lit(checks.change)))?
         .project(
             Expression::struct_from([
                 col!(FILE_ID_NAME),
@@ -199,7 +242,10 @@ pub(super) fn check_dv_update_rows(
             DV_UPDATE_CHECK_SCHEMA.clone(),
         )?
         .build()?;
-    let mut check = DvUpdateRowCheck { row_tracking };
+    let mut check = FileRowCheck {
+        checks,
+        staging_call: staging_call(Some(checks.change))?,
+    };
     visit_plan_batches(executor, plan, |batch| {
         RowVisitor::visit_rows_of(&mut check, batch)
     })
@@ -317,7 +363,7 @@ impl TryFromStructRows for LeastFailingFiles {
     }
 }
 
-/// The columns that [`check_dv_update_rows`] reads from a deletion vector update row.
+/// The columns that [`check_file_rows`] reads from a lookup row.
 static DV_UPDATE_CHECK_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "file_id": STRING,
     nullable "same_deletion_vector": BOOLEAN,
@@ -332,12 +378,14 @@ static DV_UPDATE_CHECK_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 static DV_UPDATE_CHECK_COLUMNS: LazyLock<ColumnNamesAndTypes> =
     LazyLock::new(|| DV_UPDATE_CHECK_SCHEMA.leaves(None));
 
-/// Checks each row of [`DV_UPDATE_CHECK_SCHEMA`], and stops at the first row that fails.
-struct DvUpdateRowCheck {
-    row_tracking: RowTrackingEnablement,
+/// Runs its checks on each row of [`DV_UPDATE_CHECK_SCHEMA`], and stops at the first row that
+/// fails. `staging_call` names the staging call of the rows in the errors.
+struct FileRowCheck {
+    checks: FileRowChecks,
+    staging_call: &'static str,
 }
 
-impl RowVisitor for DvUpdateRowCheck {
+impl RowVisitor for FileRowCheck {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
         DV_UPDATE_CHECK_COLUMNS.as_ref()
     }
@@ -347,13 +395,18 @@ impl RowVisitor for DvUpdateRowCheck {
             let file_id = getters[0].get_str(row, FILE_ID_NAME)?.unwrap_or_default();
             // The row's own `stats` text decides: one `stats` that fails to parse makes a parsed
             // column null in its whole batch.
-            if !has_non_negative_num_records(getters[7].get_str(row, "stats")?) {
+            if self.checks.file_facts.is_some()
+                && !has_non_negative_num_records(getters[7].get_str(row, "stats")?)
+            {
                 return Err(KernelError::invalid_transaction_state(format!(
-                    "update_deletion_vectors_ref has no non-negative stats.numRecords for file \
-                     {file_id}; deletion vectors require an accurate numRecords"
+                    "{} has no non-negative stats.numRecords for file {file_id}; deletion \
+                     vectors require an accurate numRecords",
+                    self.staging_call
                 )));
             }
-            if getters[1].get_bool(row, "same_deletion_vector")? == Some(true) {
+            if self.checks.new_deletion_vector
+                && getters[1].get_bool(row, "same_deletion_vector")? == Some(true)
+            {
                 let storage_type = getters[2]
                     .get_str(row, "new_storage_type")?
                     .unwrap_or_default();
@@ -380,7 +433,7 @@ impl RowVisitor for DvUpdateRowCheck {
                      with the same deletion vector ID '{dv_id}'"
                 )));
             }
-            if self.row_tracking == RowTrackingEnablement::Enabled {
+            if self.checks.file_facts == Some(RowTrackingEnablement::Enabled) {
                 validate_file_row_ids(
                     file_id,
                     getters[5].get_long(row, "base_row_id")?,

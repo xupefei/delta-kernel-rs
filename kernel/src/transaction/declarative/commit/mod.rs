@@ -5,7 +5,10 @@ use delta_kernel_derive::{ToSchema, TryFromStructData};
 use tracing::instrument;
 
 use super::conflict::{is_io_error, retryable_after_io};
-use super::lookup::{NON_SCAN_LOOKUP_COLUMNS, check_dv_update_rows, check_lookup, retain_lookup};
+use super::lookup::{
+    NON_SCAN_LOOKUP_COLUMNS, check_dv_update_rows, check_lookup, check_row_delete_files,
+    retain_lookup,
+};
 use super::{
     CommitResult, DV_UPDATE_CHANGE, Declarative, REMOVE_CHANGE, Transaction, UpdateTable,
     null_except, visit_plan_batches,
@@ -109,10 +112,13 @@ impl Transaction<UpdateTable, Declarative> {
     /// rejects the version.
     ///
     /// The commit returns [`KernelError::Unsupported`], before it writes, if the transaction stages
-    /// a deleted row, connector commit info or a manifest write, or a deletion vector update on a
-    /// table that doesn't allow deletion vector writes. Before it writes, the commit checks each
-    /// deletion vector update: the file needs a non-negative `numRecords` and a new deletion vector
-    /// that differs from the current one, and with row tracking it needs valid row IDs.
+    /// connector commit info or a manifest write, or a deletion vector update or a row delete on a
+    /// table that doesn't allow deletion vector writes. Before it writes, the commit checks the
+    /// file of each deletion vector update and of each row delete: the file needs a non-negative
+    /// `numRecords`, and with row tracking it needs valid row IDs. A deletion vector update also
+    /// needs a new deletion vector that differs from the current one. A row delete that passes
+    /// these checks returns [`KernelError::Unsupported`], and nothing is written, because the
+    /// commit does not merge row deletes.
     ///
     /// A blind append returns [`KernelError::InvalidTransactionState`], before it writes, if its
     /// staged reads set a predicate, files or `whole_table`, as
@@ -166,6 +172,7 @@ impl Transaction<UpdateTable, Declarative> {
         if let Some(lookup) = &lookup {
             self.validate_lookup_removes(executor, lookup)?;
             self.validate_lookup_dv_updates(executor, lookup)?;
+            self.validate_lookup_row_deletes(executor, lookup)?;
         }
 
         // === Action generation ===
@@ -238,10 +245,6 @@ impl Transaction<UpdateTable, Declarative> {
                 )
             );
         }
-        require!(
-            staged.row_deletes.is_empty(),
-            KernelError::unsupported("commit_declarative does not support delete_rows_ref")
-        );
         // A blind append must have read nothing, as Delta Spark marks it.
         if self.state.is_blind_append
             && let Some(reads) = &staged.reads
@@ -263,7 +266,7 @@ impl Transaction<UpdateTable, Declarative> {
                 )
             );
         }
-        if !staged.dv_updates.is_empty() {
+        if !staged.dv_updates.is_empty() || !staged.row_deletes.is_empty() {
             ensure_deletion_vectors_enabled(&self.state.effective_table_config)?;
         }
         require!(
@@ -286,7 +289,10 @@ impl Transaction<UpdateTable, Declarative> {
         executor: &dyn ScopedPlanExecutor,
     ) -> Result<Option<RelationRef>> {
         let staged = &self.staged_data_changes;
-        if staged.remove_files.is_empty() && staged.dv_updates.is_empty() {
+        if staged.remove_files.is_empty()
+            && staged.dv_updates.is_empty()
+            && staged.row_deletes.is_empty()
+        {
             return Ok(None);
         }
         let snapshot = self.state.read_snapshot_opt.as_ref().ok_or_else(|| {
@@ -336,6 +342,22 @@ impl Transaction<UpdateTable, Declarative> {
             return Ok(());
         }
         check_dv_update_rows(executor, lookup, self.row_tracking_enablement())
+    }
+
+    /// Checks the file of each staged row delete of the lookup. A row delete that passes the checks
+    /// returns `Unsupported`, because the commit does not merge row deletes.
+    fn validate_lookup_row_deletes(
+        &self,
+        executor: &dyn ScopedPlanExecutor,
+        lookup: &RelationRef,
+    ) -> KernelResult<()> {
+        if self.staged_data_changes.row_deletes.is_empty() {
+            return Ok(());
+        }
+        check_row_delete_files(executor, lookup, self.row_tracking_enablement())?;
+        Err(KernelError::unsupported(
+            "commit_declarative does not support delete_rows_ref",
+        ))
     }
 
     /// Retains the removes of the commit, one per staged remove. Each remove is the current
