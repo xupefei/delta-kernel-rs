@@ -4,6 +4,7 @@
 //! `i` holds `id = i`. It also writes each other file that `winner_row_changes` lists.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use rstest::rstest;
 
@@ -14,7 +15,10 @@ use crate::transaction::conflict_view::ConflictView;
 use crate::transaction::conflict_view::test_utils::{
     execute_batches, scan_rows_of_files, string_values,
 };
-use crate::transaction::declarative::test_utils::{commit_actions, deleted_rows, stage_add};
+use crate::transaction::declarative::test_utils::{
+    commit_actions, deleted_rows, stage_add, stage_scan_rows,
+};
+use crate::transaction::occ::{ConflictKind, OccCheck};
 use crate::transaction::rebase::{
     CONFLICT_VIOLATIONS_SCHEMA, ConflictChecks, DV_MERGES_SCHEMA, DeleteDelete,
 };
@@ -253,6 +257,205 @@ fn second_rebase_merges_again_after_the_rebased_commit_conflicts() -> Result<()>
     Ok(())
 }
 
+/// A delete or an add with a row that matches T's read predicate fails T at winner 1. Nothing is
+/// written.
+#[rstest]
+#[case::delete_of_a_row_t_deletes(Scenario::OverlapsTheDelete, "DELETE", OccCheck::ReadDelete)]
+#[case::add_of_a_row_t_reads(Scenario::AddsFiles, "WRITE", OccCheck::ReadAppend)]
+fn winner_change_fails_the_rebase_at_winner_one(
+    #[case] scenario: Scenario,
+    #[case] operation: &str,
+    #[case] check: OccCheck,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, dir) = base_table_with_rows(&engine, &executor)?;
+    // The file `h` of `AddsFiles` holds `id = 7`. The stats of `h2` exclude 5 and 7, so the view
+    // does not list `h2`. The test does not write it. The other scenarios have no `h`.
+    write_ids_of(&dir.path().join("h"), &[7])?;
+    let conflicted = conflict_for(&url, &engine, &executor, &scenario_spec(scenario)?)?;
+    let checks = RowLevelChecks::new(&url);
+    let files_before = table_files(&url)?;
+
+    let conflict = failed(conflicted.resolve(&checks, &executor))?;
+
+    assert_eq!(conflict.version(), CONFLICT_VERSION);
+    assert_eq!(conflict.operation(), Some(operation));
+    assert_eq!(conflict.kind(), ConflictKind::Occ(check));
+    assert_eq!(table_files(&url)?, files_before);
+    Ok(())
+}
+
+/// Winner 1 restores row 2 of `f` and deletes row 3. Neither row matches T's predicate. The
+/// restore makes `f` not mergeable, so T fails the delete-delete check at winner 1.
+#[test]
+fn winner_restore_of_a_file_t_deletes_from_fails_delete_delete_at_winner_one() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table_with_rows(&engine, &executor)?;
+    let conflicted = conflict_for(
+        &url,
+        &engine,
+        &executor,
+        &scenario_spec(Scenario::RestoresARow)?,
+    )?;
+    let checks = RowLevelChecks::new(&url);
+
+    let conflict = failed(conflicted.resolve(&checks, &executor))?;
+
+    assert_eq!(conflict.version(), CONFLICT_VERSION);
+    assert_eq!(conflict.operation(), Some("DELETE"));
+    assert_eq!(conflict.kind(), ConflictKind::Occ(OccCheck::DeleteDelete));
+    Ok(())
+}
+
+/// T reads `id = 2` from `f` and adds a file. Winner 1 restores row 2 of `f`, which matches T's
+/// predicate, so T fails the read-append check at winner 1.
+#[test]
+fn winner_restore_of_a_row_t_reads_fails_read_append_at_winner_one() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table_with_rows(&engine, &executor)?;
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.reads(Reads {
+        predicate: Some(Arc::new(Predicate::eq(col!("id"), lit(2i64)))),
+        files: Some(stage_read_files(&executor, &["f"])?),
+        whole_table: false,
+        partition_value_options: MapToStructOptions::default(),
+    });
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+    write_winners(
+        &url,
+        &[(
+            CONFLICT_VERSION,
+            dv_delete_winner("f", Some(&[2]), &[], true)?,
+        )],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let checks = RowLevelChecks::new(&url);
+
+    let conflict = failed(conflicted.resolve(&checks, &executor))?;
+
+    assert_eq!(conflict.version(), CONFLICT_VERSION);
+    assert_eq!(conflict.operation(), Some("DELETE"));
+    assert_eq!(conflict.kind(), ConflictKind::Occ(OccCheck::ReadAppend));
+    Ok(())
+}
+
+/// T reads the whole table with `id IN (5, 7)`. Winner 1 deletes rows 3 and 8, which do not match
+/// the predicate. The whole-table read ignores the predicate, so T fails the read-delete check.
+#[test]
+fn whole_table_read_fails_on_a_winner_delete_that_the_predicate_misses() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table_with_rows(&engine, &executor)?;
+    let mut txn = stage_t(&url, &engine, &executor, false)?;
+    txn.reads(Reads {
+        whole_table: true,
+        ..t_reads(&executor)?
+    });
+    write_winners(&url, &[winner_f_to_2_3_8()?]);
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let checks = RowLevelChecks::new(&url);
+
+    let conflict = failed(conflicted.resolve(&checks, &executor))?;
+
+    assert_eq!(conflict.version(), CONFLICT_VERSION);
+    assert_eq!(conflict.operation(), Some("DELETE"));
+    assert_eq!(conflict.kind(), ConflictKind::Occ(OccCheck::ReadDelete));
+    Ok(())
+}
+
+/// T restores row 2 of `f`, and reads `id IN (5, 7)` from `f`. Winner 1 deletes row 3, which does
+/// not match T's predicate. The file-level check fails T with read-append. The row-level check
+/// fails T with delete-delete, because T's deletion vector update of `f` is not mergeable.
+#[rstest]
+#[case::file_level(false, OccCheck::ReadAppend)]
+#[case::row_level(true, OccCheck::DeleteDelete)]
+fn restore_of_a_row_fails_t_at_winner_one(
+    #[case] row_level: bool,
+    #[case] check: OccCheck,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table_with_rows(&engine, &executor)?;
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.ack_row_tracking_preservation();
+    txn.update_deletion_vectors_ref(
+        stage_new_dv(&executor, "f", &inline_dv(&[])?)?,
+        stage_scan_rows(&executor, &engine, &snapshot)?,
+    );
+    txn.reads(t_reads(&executor)?);
+    write_winners(
+        &url,
+        &[(
+            CONFLICT_VERSION,
+            dv_delete_winner("f", Some(&[2]), &[2, 3], false)?,
+        )],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let row_checks = RowLevelChecks::new(&url);
+    let checks: &dyn ConflictChecks = if row_level {
+        &row_checks
+    } else {
+        &FileLevelChecks
+    };
+
+    let conflict = failed(conflicted.resolve(checks, &executor))?;
+
+    assert_eq!(conflict.version(), CONFLICT_VERSION);
+    assert_eq!(conflict.operation(), Some("DELETE"));
+    assert_eq!(conflict.kind(), ConflictKind::Occ(check));
+    Ok(())
+}
+
+/// Winner 1 removes `f`, which T reads. The view gives a remove no row index, so the row-level
+/// check reads every row of `f`. Rows 5 and 7 match T's predicate. Both checks fail T with
+/// read-delete at winner 1.
+#[rstest]
+#[case::file_level(false)]
+#[case::row_level(true)]
+fn removal_of_a_file_that_t_reads_fails_read_delete_at_winner_one(
+    #[case] row_level: bool,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table_with_rows(&engine, &executor)?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
+    write_winners(
+        &url,
+        &[(
+            CONFLICT_VERSION,
+            vec![
+                json!({"commitInfo": {"operation": "DELETE"}}),
+                remove_json("f", Some(&inline_dv(&[2])?), true),
+            ],
+        )],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let row_checks = RowLevelChecks::new(&url);
+    let checks: &dyn ConflictChecks = if row_level {
+        &row_checks
+    } else {
+        &FileLevelChecks
+    };
+
+    let conflict = failed(conflicted.resolve(checks, &executor))?;
+
+    assert_eq!(conflict.version(), CONFLICT_VERSION);
+    assert_eq!(conflict.operation(), Some("DELETE"));
+    assert_eq!(conflict.kind(), ConflictKind::Occ(OccCheck::ReadDelete));
+    Ok(())
+}
+
 /// T deletes rows of `f`, and adds a file. Winner 1 adds `h`, and moves the row-tracking mark up by
 /// 10. The stats of `h` can match T's predicate, but its rows do not, so T rebases. T's new file
 /// gets a `baseRowId` above the winner's mark, and `f` keeps its `baseRowId`.
@@ -304,5 +507,67 @@ fn rebase_past_a_winner_that_moves_the_row_tracking_mark() -> Result<()> {
     let f_base_at_4 = base_row_id(&url, 4, "f")?
         .ok_or_else(|| KernelError::generic("f has no baseRowId at version 4"))?;
     assert_eq!(f_base_at_4, f_base_at_2, "f changed its baseRowId");
+    Ok(())
+}
+
+/// T reads `f`, and adds a file. Winner 1 rewrites `f` into `h` and copies its rows. Winner 2
+/// deletes row 4 of `h`, which holds `id = 5`.
+///
+/// With `dataChange` false, the view lists no row change for the rewrite, and `h` joins T's read
+/// files. Winner 2 then fails T at version 4 with read-delete.
+///
+/// With `dataChange` true, the view gives NULL row indexes for `f` and `h`. The check reads both
+/// files whole, so winner 1 fails T with read-append. The view has no change data feed, so this
+/// is the safe answer.
+#[rstest]
+#[case::without_data_change(false, CONFLICT_VERSION + 1, "DELETE", OccCheck::ReadDelete)]
+#[case::with_data_change(true, CONFLICT_VERSION, "WRITE", OccCheck::ReadAppend)]
+fn rewrite_that_copies_rows_joins_the_read_files_and_fails_t(
+    #[case] data_change: bool,
+    #[case] version: Version,
+    #[case] operation: &str,
+    #[case] check: OccCheck,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, dir) = base_table_with_rows(&engine, &executor)?;
+    // `h` holds the rows of `f` that the deletion vector of `f` does not delete.
+    write_ids_of(&dir.path().join("h"), &[0, 1, 3, 4, 5, 6, 7, 8, 9])?;
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.reads(t_reads(&executor)?);
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+    let rewrite = vec![
+        commit_info(None),
+        remove_json("f", Some(&inline_dv(&[2])?), data_change),
+        add_with_stats("h", id_stats(9, 0, 9), data_change),
+    ];
+    write_winners(
+        &url,
+        &[
+            (CONFLICT_VERSION, rewrite),
+            (
+                CONFLICT_VERSION + 1,
+                dv_delete_winner("h", None, &[4], false)?,
+            ),
+        ],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let mut read_files = file_ids(&executor, conflicted.txn_read_files(&executor)?)?;
+    read_files.sort();
+    assert_eq!(read_files, vec!["f", "h"]);
+    let checks = RowLevelChecks::new(&url);
+
+    let conflict = failed(conflicted.resolve(&checks, &executor))?;
+
+    assert_eq!(conflict.version(), version);
+    assert_eq!(conflict.operation(), Some(operation));
+    assert_eq!(conflict.kind(), ConflictKind::Occ(check));
     Ok(())
 }

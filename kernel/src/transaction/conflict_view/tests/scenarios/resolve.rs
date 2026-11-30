@@ -18,7 +18,7 @@ use crate::schema::{DataType, StructField, StructType, schema_ref};
 use crate::transaction::declarative::test_utils::{
     ConflictCommitter, assert_error_containing, assert_no_version_written, commit_actions,
     create_test_table, declarative_append, declarative_append_with, deleted_rows, stage_add,
-    stage_deleted_rows, stage_new_dv, stage_scan_rows,
+    stage_deleted_rows, stage_new_dv,
 };
 use crate::transaction::occ::{Conflict, ConflictKind, FileLevelChecks, OccCheck, WinnerRule};
 use crate::transaction::rebase::{
@@ -1288,62 +1288,6 @@ fn resolve_rejects_a_null_in_a_merged_domain_row(#[case] row: Vec<Scalar>) -> Re
         conflicted.resolve(&checks, &scope),
         "ConflictChecks::merge_domains returns a NULL domain or configuration",
     )
-}
-
-#[test]
-fn resolve_fails_a_restore_with_a_read_append_at_winner_one() -> Result<()> {
-    let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
-    let (url, _dir) = base_table(&engine, &executor)?;
-    // T restores row 2 of `f`, and reads `f`. Winner 1 deletes row 3 of `f`.
-    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
-    let mut txn = declarative_append(&url, &engine)?;
-    txn.ack_row_tracking_preservation();
-    txn.update_deletion_vectors_ref(
-        stage_new_dv(&executor, "f", &inline_dv(&[])?)?,
-        stage_scan_rows(&executor, &engine, &snapshot)?,
-    );
-    txn.reads(Reads {
-        predicate: None,
-        files: Some(stage_read_files(&executor, &["f"])?),
-        whole_table: false,
-        partition_value_options: MapToStructOptions::default(),
-    });
-    let winners = scenario_spec(Scenario::DeletesInTwoFiles)?.winners;
-    // Winner 1 is the first winner of the scenario.
-    write_winners(&url, &winners[..1]);
-    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
-
-    let conflict = failed(conflicted.resolve(&FileLevelChecks, &executor))?;
-
-    assert_eq!(conflict.version(), CONFLICT_VERSION);
-    assert_eq!(conflict.kind(), ConflictKind::Occ(OccCheck::ReadAppend));
-    Ok(())
-}
-
-#[test]
-fn resolve_fails_a_winner_that_removes_a_file_t_read() -> Result<()> {
-    let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
-    let (url, _dir) = base_table(&engine, &executor)?;
-    let txn = stage_t(&url, &engine, &executor, false)?;
-    write_winners(
-        &url,
-        &[(
-            CONFLICT_VERSION,
-            vec![
-                json!({"commitInfo": {"operation": "DELETE"}}),
-                remove_json("f", Some(&inline_dv(&[2])?), true),
-            ],
-        )],
-    );
-    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
-
-    let conflict = failed(conflicted.resolve(&FileLevelChecks, &executor))?;
-
-    assert_eq!(conflict.version(), CONFLICT_VERSION);
-    assert_eq!(conflict.kind(), ConflictKind::Occ(OccCheck::ReadDelete));
-    Ok(())
 }
 
 #[test]
