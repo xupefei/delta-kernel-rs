@@ -1,4 +1,4 @@
-use super::{LoserFacts, ensure_supported_loser, view_checks};
+use super::{ensure_checkable, view_checks};
 use crate::KernelResult;
 use crate::plans::{PlanBuilder, ScopedPlanExecutor};
 use crate::transaction::conflict_view::ConflictView;
@@ -53,10 +53,4 @@ impl ConflictChecks for FileLevelChecks {
             merges: None,
         })
     }
-}
-
-/// Runs the guard of base conflict detection on `view`, so that no check plan is returned for a
-/// transaction that base detection rejects.
-fn ensure_checkable(view: &dyn ConflictView) -> KernelResult<()> {
-    ensure_supported_loser(&LoserFacts::from_view(view))
 }

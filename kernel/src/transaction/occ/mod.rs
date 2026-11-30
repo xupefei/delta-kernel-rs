@@ -136,26 +136,113 @@ pub(crate) fn detect_conflicts(
     view: &dyn ConflictView,
     ex: &dyn ScopedPlanExecutor,
 ) -> KernelResult<Option<Conflict>> {
-    let txn = view.txn();
-    let winners = view.winner_facts();
-    let facts = LoserFacts::from_view(view);
-    ensure_supported_loser(&facts)?;
-    ensure_winners_follow_checked_version(facts.checked_version, winners)?;
-    if winners.is_empty() {
+    ensure_checkable(view)?;
+    // With no winner, every check passes, so no file-level plan is built.
+    if view.winner_facts().is_empty() {
         return Ok(None);
     }
+    let outcome = check_winners(view, ex, || {
+        let plans = FileCheckPlans {
+            read_append: read_append(view, ex)?,
+            read_delete: read_delete(view, ex)?,
+            delete_delete: delete_delete(view, ex)?,
+        };
+        Ok((plans, ()))
+    })?;
+    Ok(match outcome {
+        CheckOutcome::Conflict(conflict) => Some(conflict),
+        CheckOutcome::Clear(()) => None,
+    })
+}
+
+/// The plans of the three file-level checks, which [`check_winners`] runs in order. Each plan
+/// gives `{version, file_id}` rows.
+pub(crate) struct FileCheckPlans {
+    pub(crate) read_append: PlanBuilder,
+    pub(crate) read_delete: PlanBuilder,
+    pub(crate) delete_delete: PlanBuilder,
+}
+
+/// The result of [`check_winners`].
+pub(crate) enum CheckOutcome<T> {
+    /// The first check that T fails.
+    Conflict(Conflict),
+    /// No check fails. The value is the one that the file-level plans returned.
+    Clear(T),
+}
+
+/// Runs the winner rules, the file-level checks and the row-tracking marks, in that order, and
+/// returns the first failure.
+///
+/// `file_plans` runs after the winner rules pass, so an engine's plans never run for a T that a
+/// winner rule fails. The caller runs [`ensure_checkable`] first.
+pub(crate) fn check_winners<T>(
+    view: &dyn ConflictView,
+    ex: &dyn ScopedPlanExecutor,
+    file_plans: impl FnOnce() -> KernelResult<(FileCheckPlans, T)>,
+) -> KernelResult<CheckOutcome<T>> {
     // T merges no domain, so no winner domain is exempt from `DomainConflict`.
-    let no_merged_domains = HashSet::new();
-    if let Some(conflict) = first_winner_conflict(winners, txn, &no_merged_domains) {
+    if let Some(conflict) = winner_rule_conflict(view, &HashSet::new())? {
+        return Ok(CheckOutcome::Conflict(conflict));
+    }
+    let (plans, value) = file_plans()?;
+    let winners = view.winner_facts();
+    if let Some(conflict) = first_file_conflict(
+        winners,
+        ex,
+        plans.read_append,
+        plans.read_delete,
+        plans.delete_delete,
+    )? {
+        return Ok(CheckOutcome::Conflict(conflict));
+    }
+    ensure_row_tracking_marks(winners)?;
+    Ok(CheckOutcome::Clear(value))
+}
+
+/// Runs the guards that every check of T needs, before the winners are checked.
+///
+/// Every conflict check calls it first, so an engine's checks reject the same transactions as
+/// base detection.
+pub(crate) fn ensure_checkable(view: &dyn ConflictView) -> KernelResult<()> {
+    let facts = LoserFacts::from_view(view);
+    ensure_supported_loser(&facts)?;
+    ensure_winners_follow_checked_version(facts.checked_version, view.winner_facts())
+}
+
+/// Returns the first winner that breaks a winner rule, and then rejects a manifest-commit winner.
+///
+/// A domain in `merged_domains` doesn't break `DomainConflict`. The caller must already have
+/// merged each such domain into T. The caller runs [`ensure_checkable`] first.
+fn winner_rule_conflict(
+    view: &dyn ConflictView,
+    merged_domains: &HashSet<String>,
+) -> KernelResult<Option<Conflict>> {
+    let winners = view.winner_facts();
+    if let Some(conflict) = first_winner_conflict(winners, view.txn(), merged_domains) {
         return Ok(Some(conflict));
     }
     ensure_no_manifest_commit(winners)?;
+    Ok(None)
+}
+
+/// Returns the earliest violation of the three file-level checks, or `None` when there is none.
+///
+/// Each plan gives `{version, file_id}` rows. The violations order by (version, check), so the
+/// first one is the least winner version, then read-append, read-delete and delete-delete.
+fn first_file_conflict(
+    winners: &[WinnerFacts],
+    ex: &dyn ScopedPlanExecutor,
+    read_append_rows: PlanBuilder,
+    read_delete_rows: PlanBuilder,
+    delete_delete_rows: PlanBuilder,
+) -> KernelResult<Option<Conflict>> {
     // Each check gives the rows of one (version, file_id) pair. The rows of each check are tagged
     // with its name, so the least (version, check) of the union is the first violation.
     let plan = PlanBuilder::union_all([
-        violations(read_append(view, ex)?, OccCheck::ReadAppend)?,
-        violations(read_delete(view, ex)?, OccCheck::ReadDelete)?,
-        violations(delete_delete(view, ex)?, OccCheck::DeleteDelete)?,
+        violations(read_append_rows, OccCheck::ReadAppend)?,
+        violations(read_delete_rows, OccCheck::ReadDelete)?,
+        violations(delete_delete_rows, OccCheck::DeleteDelete)?,
     ])?
     // One row for each (check, version). Nothing reads the count.
     .aggregate_by([column_name!(CHECK), column_name!(VERSION)], |aggs| {
@@ -163,11 +250,7 @@ pub(crate) fn detect_conflicts(
     })?
     .build()?;
     let rows = ex.execute_op(Operation::QueryPlan(plan))?;
-    if let Some(conflict) = first_occ_conflict(rows, winners)? {
-        return Ok(Some(conflict));
-    }
-    ensure_row_tracking_marks(winners)?;
-    Ok(None)
+    first_occ_conflict(rows, winners)
 }
 
 /// The facts about T that the checks read, derived from [`TxnFacts`] and the read scope.
