@@ -1,6 +1,7 @@
 //! Tests of [`ConflictedTransaction::resolve`] on the scenario tables of the conflict view.
 //!
 //! The checks are [`FileLevelChecks`], or a [`SetChecks`] that answers with the plans of the test.
+//! The `row_level` module tests a row-level check.
 
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
@@ -30,6 +31,8 @@ use crate::{
     Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize, FilteredEngineData,
     JsonHandler, KernelResult, KernelResultIterator, PredicateRef, SchemaRef,
 };
+
+mod row_level;
 
 /// A set of answers for the `ConflictChecks` methods. A file-level method without an answer uses
 /// [`FileLevelChecks`]. `merge_domains` without an answer merges no domain.
@@ -721,8 +724,11 @@ fn resolve_rejects_an_answer_that_breaks_the_contract(
         merges: Some(merges_of(merged)?),
         ..no_violations()?
     };
+    let files_before = table_files(&url)?;
 
-    assert_invalid_state(conflicted.resolve(&checks, &executor), message)
+    assert_invalid_state(conflicted.resolve(&checks, &executor), message)?;
+    assert_eq!(table_files(&url)?, files_before);
+    Ok(())
 }
 
 /// Builds a `merge_domains` plan with one `(domain, configuration)` row for each entry.
@@ -768,8 +774,35 @@ fn winner_removes_domain(version: Version, domain: &str) -> (Version, Vec<Value>
     )
 }
 
-/// A DV-mode DELETE of `path`, like [`dv_delete_winner`]. Its add also has `numRecords`,
-/// `baseRowId` and `defaultRowCommitVersion`. A deletion vector merge reads `numRecords`.
+/// Sets the fields that a merge of the deletion vector of `add` reads: `numRecords` in its stats,
+/// `baseRowId` and `defaultRowCommitVersion`.
+fn set_merge_fields(add: &mut Value) {
+    add["stats"] = json!(json!({"numRecords": 10}).to_string());
+    add["baseRowId"] = json!(0);
+    add["defaultRowCommitVersion"] = json!(1);
+}
+
+/// Returns the `delta.rowTracking` domain action of a winner that sets the high-water mark to
+/// `mark`.
+fn row_tracking_mark(mark: i64) -> Value {
+    json!({"domainMetadata": {
+        "domain": "delta.rowTracking",
+        "configuration": format!("{{\"rowIdHighWaterMark\":{mark}}}"),
+        "removed": false,
+    }})
+}
+
+/// Returns the row-tracking high-water mark of the latest snapshot of the table at `url`.
+fn read_mark(url: &Url, engine: &SyncEngine) -> Result<i64> {
+    let mark = Snapshot::builder_for(url.clone())
+        .build(engine)?
+        .reader()
+        .get_row_tracking_high_water_mark(engine)?;
+    Ok(mark.ok_or_else(|| KernelError::generic("The base table has no row-tracking mark"))?)
+}
+
+/// A DV-mode DELETE of `path`, like [`dv_delete_winner`]. Its add has the fields of
+/// [`set_merge_fields`].
 fn dv_delete_winner_with_num_records(
     path: &str,
     before: Option<&[u64]>,
@@ -778,9 +811,7 @@ fn dv_delete_winner_with_num_records(
     let mut winner = dv_delete_winner(path, before, after, false)?;
     for action in &mut winner {
         if let Some(add) = action.get_mut("add") {
-            add["stats"] = json!(json!({"numRecords": 10}).to_string());
-            add["baseRowId"] = json!(0);
-            add["defaultRowCommitVersion"] = json!(1);
+            set_merge_fields(add);
         }
     }
     Ok(winner)
@@ -1430,11 +1461,7 @@ fn resolve_rejects_a_provided_mark_that_a_winner_moved() -> Result<()> {
             CONFLICT_VERSION,
             vec![
                 json!({"commitInfo": {"operation": "SET TBLPROPERTIES"}}),
-                json!({"domainMetadata": {
-                    "domain": "delta.rowTracking",
-                    "configuration": "{\"rowIdHighWaterMark\":30}",
-                    "removed": false
-                }}),
+                row_tracking_mark(30),
             ],
         )],
     );
@@ -1455,11 +1482,7 @@ fn resolve_keeps_a_provided_mark_when_a_winner_writes_the_same_mark() -> Result<
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
     let (url, _dir) = base_table(&engine, &executor)?;
-    let read_mark = Snapshot::builder_for(url.clone())
-        .build(&engine)?
-        .reader()
-        .get_row_tracking_high_water_mark(&engine)?
-        .ok_or_else(|| KernelError::generic("The base table has no row-tracking mark"))?;
+    let read_mark = read_mark(&url, &engine)?;
     let txn = stage_t(&url, &engine, &executor, false)?.with_row_tracking_high_water_mark(25)?;
     write_winners(
         &url,
@@ -1467,11 +1490,7 @@ fn resolve_keeps_a_provided_mark_when_a_winner_writes_the_same_mark() -> Result<
             CONFLICT_VERSION,
             vec![
                 json!({"commitInfo": {"operation": "SET TBLPROPERTIES"}}),
-                json!({"domainMetadata": {
-                    "domain": "delta.rowTracking",
-                    "configuration": format!("{{\"rowIdHighWaterMark\":{read_mark}}}"),
-                    "removed": false
-                }}),
+                row_tracking_mark(read_mark),
             ],
         )],
     );
@@ -1501,11 +1520,7 @@ fn resolve_rejects_a_provided_mark_that_an_earlier_winner_moved() -> Result<()> 
                 CONFLICT_VERSION,
                 vec![
                     json!({"commitInfo": {"operation": "SET TBLPROPERTIES"}}),
-                    json!({"domainMetadata": {
-                        "domain": "delta.rowTracking",
-                        "configuration": "{\"rowIdHighWaterMark\":30}",
-                        "removed": false
-                    }}),
+                    row_tracking_mark(30),
                 ],
             ),
             (
@@ -1538,11 +1553,7 @@ fn resolve_rejects_a_provided_mark_that_a_winner_moved_below_it() -> Result<()> 
             CONFLICT_VERSION,
             vec![
                 json!({"commitInfo": {"operation": "SET TBLPROPERTIES"}}),
-                json!({"domainMetadata": {
-                    "domain": "delta.rowTracking",
-                    "configuration": "{\"rowIdHighWaterMark\":21}",
-                    "removed": false
-                }}),
+                row_tracking_mark(21),
             ],
         )],
     );

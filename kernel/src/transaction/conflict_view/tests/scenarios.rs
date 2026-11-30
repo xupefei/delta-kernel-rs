@@ -7,7 +7,7 @@
 //! The winners are commit files. Kernel's commit path does not write the `noRowsCopied` and
 //! `restoresDeletedRows` tags, so the winners write them directly.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rstest::rstest;
@@ -151,28 +151,8 @@ fn scenario_spec(scenario: Scenario) -> Result<Spec> {
                 3,
                 vec![
                     commit_info(None),
-                    add_with_stats(
-                        "h",
-                        json!({
-                            "numRecords": 1,
-                            "minValues": {"id": 7},
-                            "maxValues": {"id": 7},
-                            "nullCount": {"id": 0},
-                        })
-                        .to_string(),
-                        true,
-                    ),
-                    add_with_stats(
-                        "h2",
-                        json!({
-                            "numRecords": 5,
-                            "minValues": {"id": 0},
-                            "maxValues": {"id": 4},
-                            "nullCount": {"id": 0},
-                        })
-                        .to_string(),
-                        true,
-                    ),
+                    add_with_stats("h", id_stats(1, 7, 7), true),
+                    add_with_stats("h2", id_stats(5, 0, 4), true),
                 ],
             )],
             t_removes_g: false,
@@ -248,19 +228,7 @@ fn stage_t(
     let mut txn = declarative_append(url, engine)?;
     txn.ack_row_tracking_preservation();
     txn.delete_rows_ref(stage_deleted_rows(executor, "f", &[5, 7])?);
-
-    let read_files =
-        PlanBuilder::values(FILE_ID_SCHEMA.clone(), vec![vec!["f".into()]])?.build()?;
-    let id_in_5_or_7 = Predicate::or(
-        Predicate::eq(col!("id"), lit(5i64)),
-        Predicate::eq(col!("id"), lit(7i64)),
-    );
-    txn.reads(Reads {
-        predicate: Some(id_in_5_or_7.into()),
-        files: Some(executor.execute_and_retain("read_files", read_files)?),
-        whole_table: false,
-        partition_value_options: MapToStructOptions::default(),
-    });
+    txn.reads(t_reads(executor)?);
     if removes_g {
         stage_removes(&mut txn, executor, &["g"])?;
     }
@@ -280,6 +248,29 @@ fn conflict_for(
     let txn = stage_t(url, engine, executor, spec.t_removes_g)?;
     write_winners(url, &spec.winners);
     into_conflicted(txn.commit_declarative(engine, executor)?)
+}
+
+/// Returns the paths of every file under the local table at `url`, sorted. A test compares them
+/// before and after a call that must write nothing.
+fn table_files(url: &Url) -> KernelResult<Vec<PathBuf>> {
+    fn collect(dir: &Path, files: &mut Vec<PathBuf>) -> KernelResult<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                collect(&path, files)?;
+            } else {
+                files.push(path);
+            }
+        }
+        Ok(())
+    }
+    let root = url
+        .to_file_path()
+        .map_err(|()| KernelError::generic("Table URL is not a file URL"))?;
+    let mut files = Vec::new();
+    collect(&root, &mut files)?;
+    files.sort();
+    Ok(files)
 }
 
 /// Checks each view of `conflicted` against the rows of `spec`.
@@ -330,15 +321,17 @@ fn conflict_view_matches_the_scenario(#[case] scenario: Scenario) -> Result<()> 
     assert_views(&conflicted, &executor, spec)
 }
 
-/// Writes `file` as a parquet file with one nullable `id` column, which holds the values 0 to 9.
-fn write_ids(file: &Path) -> KernelResult<()> {
+/// Writes `file` as a parquet file with one nullable `id` column that holds `ids`.
+fn write_ids_of(file: &Path, ids: &[i64]) -> KernelResult<()> {
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "id",
         ArrowDataType::Int64,
         true,
     )]));
-    let ids: Vec<i64> = (0..10).collect();
-    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(ids))])?;
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from(ids.to_vec()))],
+    )?;
     let out = std::fs::File::create(file).map_err(KernelError::from)?;
     let mut writer = ArrowWriter::try_new(out, schema, None)?;
     writer.write(&batch)?;
@@ -346,12 +339,47 @@ fn write_ids(file: &Path) -> KernelResult<()> {
     Ok(())
 }
 
+/// Creates the base table of [`base_table`], and writes the data file `f` with ten rows. Row `i`
+/// holds `id = i`.
+fn base_table_with_rows(
+    engine: &SyncEngine,
+    executor: &ScopedSyncPlanExecutor,
+) -> Result<(Url, TempDir)> {
+    let (url, dir) = base_table(engine, executor)?;
+    write_ids_of(&dir.path().join("f"), &(0..10).collect::<Vec<i64>>())?;
+    Ok((url, dir))
+}
+
+/// The `stats` JSON of a file of `records` rows, whose `id` ranges from `min` to `max`.
+fn id_stats(records: i64, min: i64, max: i64) -> String {
+    json!({
+        "numRecords": records,
+        "minValues": {"id": min},
+        "maxValues": {"id": max},
+        "nullCount": {"id": 0},
+    })
+    .to_string()
+}
+
+/// T's reads: `id IN (5, 7)` over the read files {`f`}.
+fn t_reads(executor: &dyn ScopedPlanExecutor) -> KernelResult<Reads> {
+    let read_files =
+        PlanBuilder::values(FILE_ID_SCHEMA.clone(), vec![vec!["f".into()]])?.build()?;
+    Ok(Reads {
+        predicate: Some(Arc::new(Predicate::or(
+            Predicate::eq(col!("id"), lit(5i64)),
+            Predicate::eq(col!("id"), lit(7i64)),
+        ))),
+        files: Some(executor.execute_and_retain("read_files", read_files)?),
+        ..Default::default()
+    })
+}
+
 #[test]
 fn winner_delete_rows_select_dynamic_scan_rows_by_row_index() -> Result<()> {
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
-    let (url, dir) = base_table(&engine, &executor)?;
-    write_ids(&dir.path().join("f"))?;
+    let (url, _dir) = base_table_with_rows(&engine, &executor)?;
     let conflicted = conflict_for(
         &url,
         &engine,
@@ -368,8 +396,7 @@ fn winner_delete_rows_select_dynamic_scan_rows_by_row_index() -> Result<()> {
 fn changed_rows_of_file_keep_the_rows_that_match_the_predicate() -> Result<()> {
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
-    let (url, dir) = base_table(&engine, &executor)?;
-    write_ids(&dir.path().join("f"))?;
+    let (url, _dir) = base_table_with_rows(&engine, &executor)?;
     let conflicted = conflict_for(
         &url,
         &engine,
