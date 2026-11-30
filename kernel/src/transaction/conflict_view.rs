@@ -15,8 +15,8 @@ use crate::action_reconciliation::plan::VERSION;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{ADD_NAME, DomainMetadata, REMOVE_NAME};
 use crate::expressions::{
-    ArrayData, ColumnName, Expression, MapData, Predicate, Scalar, StructData, UnaryExpressionOp,
-    col, column_name, lit, null_lit,
+    ArrayData, ColumnName, Expression, MapData, MapToStructOptions, Predicate, Scalar, StructData,
+    UnaryExpressionOp, col, column_name, lit, null_lit,
 };
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
 use crate::schema::{
@@ -48,8 +48,8 @@ pub trait ConflictView: sealed::Sealed {
     fn winner_commits(&self) -> PlanBuilder;
 
     /// One row for each file that a winner adds, removes or changes with a deletion vector. The
-    /// columns are those of [`WINNER_FILE_CHANGES_SCHEMA`]. On a partitioned table, this returns
-    /// an `Unsupported` error.
+    /// columns are those of [`WINNER_FILE_CHANGES_SCHEMA`], and a partitioned table adds a
+    /// `partition` column.
     ///
     /// The first call retains the relation in `ex`. Later calls return the same relation, so they
     /// are valid only in the scope of that first call.
@@ -85,26 +85,14 @@ impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
 
     fn winner_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
         cached(&self.conflict.winner_file_changes_retained, || {
-            if self
-                .conflict
-                .txn_facts
-                .logical_partition_schema()
-                .num_fields()
-                > 0
-            {
-                return Err(KernelError::unsupported(
-                    "winner_file_changes does not support partitioned tables",
-                ));
-            }
             let full = self.full_winner_file_changes(ex)?;
-            let columns = WINNER_FILE_CHANGES_SCHEMA
+            let schema =
+                winner_file_changes_schema(self.conflict.txn_facts.logical_partition_schema())?;
+            let columns = schema
                 .fields()
                 .map(|field| Expression::column([field.name().as_str()]));
             let plan = PlanBuilder::relation_source(full)
-                .project(
-                    Expression::struct_from(columns),
-                    WINNER_FILE_CHANGES_SCHEMA.clone(),
-                )?
+                .project(Expression::struct_from(columns), schema)?
                 .build()?;
             ex.execute_and_retain("winner_file_changes", plan)
         })
@@ -364,6 +352,13 @@ pub static TXN_READ_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// The rows of [`ConflictView::winner_file_changes`]: one row for each file that a winner adds,
 /// removes or changes with a deletion vector.
 ///
+/// This constant holds the fixed columns. On a partitioned table, the relation also has a
+/// `partition` struct column. Its type is the logical partition schema of the table, with nullable
+/// fields. The struct is never NULL. A field is NULL when its partition value is NULL or absent. A
+/// remove may lack `partitionValues`, as `PROTOCOL.md` allows. Its row then has NULL fields, unless
+/// an add of the same path in the same commit gives the values. An unpartitioned table has no
+/// `partition` column. Offset-less `TIMESTAMP` partition values are read with
+/// `Reads::partition_value_options` of T, or in UTC when T ran no scan.
 ///
 /// - `version`: the winner's version.
 /// - `file_id`: the `path` of the file. A remove and an add of one path in one commit make one row.
@@ -409,6 +404,9 @@ pub static TXN_FILE_CHANGES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "fail_on_overlap": BOOLEAN,
 };
 
+/// The name of the struct column of the logical partition values in the winner and T file changes.
+pub(crate) const PARTITION: &str = "partition";
+
 /// The `change_kind` of a winner add in [`WINNER_FILE_CHANGES_SCHEMA`].
 pub(crate) const CHANGE_KIND_ADD: &str = "add";
 /// The `change_kind` of a winner remove in [`WINNER_FILE_CHANGES_SCHEMA`].
@@ -453,6 +451,24 @@ pub(super) fn winner_no_rows_copied(
         }
     }
     Ok(flags)
+}
+
+/// Returns the schema of [`ConflictView::winner_file_changes`]: the fixed columns, then the
+/// `partition` struct on a partitioned table.
+pub(crate) fn winner_file_changes_schema(logical_partition: &SchemaRef) -> KernelResult<SchemaRef> {
+    let partition = (logical_partition.num_fields() > 0)
+        .then(|| {
+            let fields = logical_partition
+                .fields()
+                .map(|field| StructField::nullable(field.name(), field.data_type().clone()));
+            StructType::try_new(fields).map(|partition| StructField::nullable(PARTITION, partition))
+        })
+        .transpose()?;
+    let fields = WINNER_FILE_CHANGES_SCHEMA
+        .fields()
+        .cloned()
+        .chain(partition);
+    Ok(Arc::new(StructType::try_new(fields)?))
 }
 
 /// Returns the values of one winner's row, in the order of [`WINNER_COMMITS_SCHEMA`].
@@ -697,6 +713,8 @@ const NEW_BITMAP: &str = "new_bitmap";
 const LOAD_OLD_DV: &str = "load_old_dv";
 const LOAD_NEW_DV: &str = "load_new_dv";
 const LOAD_READ_DV: &str = "load_read_dv";
+/// The struct that holds the physical partition values, before it is renamed to `partition`.
+const PHYSICAL_PARTITION: &str = "physical_partition";
 /// The columns of the lookup that `txn_file_changes` reads.
 const CHANGE: &str = "change";
 const DELETED: &str = "deleted";
@@ -707,6 +725,17 @@ const READ_DELETION_VECTOR: &str = "read_deletion_vector";
 const READ_BITMAP: &str = "read_bitmap";
 
 impl ConflictedTransaction<UpdateTable, Declarative> {
+    /// Returns the options that parse the partition values of the winners. T without reads uses
+    /// the default options.
+    fn partition_value_options(&self) -> MapToStructOptions {
+        self.transaction
+            .staged_data_changes
+            .reads
+            .as_ref()
+            .map(|reads| reads.partition_value_options.clone())
+            .unwrap_or_default()
+    }
+
     /// Returns the winner file changes with the internal bitmap columns. The first call retains
     /// the relation in `ex`, and later calls return it.
     fn full_winner_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
@@ -804,6 +833,37 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
             .load_deletion_vectors(table_root.clone(), column_name!(LOAD_OLD_DV), OLD_BITMAP)?
             .load_deletion_vectors(table_root, column_name!(LOAD_NEW_DV), NEW_BITMAP)?;
 
+        // The MapToStruct keys are physical names, and its output names come from the schema it
+        // is given. So it builds the physical struct, and the final projection renames it.
+        let logical = self.conflict.txn_facts.logical_partition_schema();
+        let physical_names: Vec<String> = config.physical_partition_columns().collect();
+        let partitioned = logical.num_fields() > 0;
+        let rows = if partitioned {
+            if physical_names.len() != logical.num_fields() {
+                return Err(KernelError::internal_error(
+                    "The physical and logical partition columns differ in number",
+                ));
+            }
+            let physical = StructType::try_new(
+                logical
+                    .fields()
+                    .zip(&physical_names)
+                    .map(|(field, name)| StructField::nullable(name, field.data_type().clone())),
+            )?;
+            // The add's values come first. A remove may lack its values, so the add's
+            // values fill the partition of a `dv_update` pair.
+            let partition_values =
+                Expression::coalesce([col!(ADD_PARTITION_VALUES), col!(REMOVE_PARTITION_VALUES)]);
+            rows.project_patch(|patch| {
+                patch.append(
+                    StructField::nullable(PHYSICAL_PARTITION, physical),
+                    Expression::map_to_struct(partition_values, self.partition_value_options()),
+                )
+            })?
+        } else {
+            rows
+        };
+
         let mut columns = vec![
             col!(VERSION),
             col!(FILE_ID_NAME),
@@ -837,18 +897,25 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
             ),
             col!(NO_ROWS_COPIED),
         ];
+        if partitioned {
+            columns.push(Expression::struct_from(
+                physical_names
+                    .iter()
+                    .map(|name| Expression::column([PHYSICAL_PARTITION, name.as_str()])),
+            ));
+        }
         columns.extend([col!(OLD_BITMAP), col!(NEW_BITMAP)]);
         rows.project(
             Expression::struct_from(columns),
-            winner_file_changes_full_schema()?,
+            winner_file_changes_full_schema(logical)?,
         )
     }
 }
 
 /// Returns the schema of the full winner file changes: the schema of
-/// [`WINNER_FILE_CHANGES_SCHEMA`], then the two internal bitmap columns.
-fn winner_file_changes_full_schema() -> KernelResult<SchemaRef> {
-    let public = WINNER_FILE_CHANGES_SCHEMA.clone();
+/// [`winner_file_changes_schema`], then the two internal bitmap columns.
+fn winner_file_changes_full_schema(logical_partition: &SchemaRef) -> KernelResult<SchemaRef> {
+    let public = winner_file_changes_schema(logical_partition)?;
     let internal =
         [OLD_BITMAP, NEW_BITMAP].map(|name| StructField::not_null(name, DataType::BINARY));
     let fields = public.fields().cloned().chain(internal);
@@ -978,7 +1045,7 @@ mod tests {
     };
     use crate::arrow::array::{Array, AsArray, BinaryArray, RecordBatch};
     use crate::arrow::compute::concat_batches;
-    use crate::arrow::datatypes::Int64Type;
+    use crate::arrow::datatypes::{Int64Type, TimestampMicrosecondType};
     use crate::committer::FileSystemCommitter;
     use crate::engine::arrow_data::EngineDataArrowExt;
     use crate::engine::sync::SyncEngine;
@@ -986,6 +1053,7 @@ mod tests {
     use crate::object_store::local::LocalFileSystem;
     use crate::plans::{Operation, Plan};
     use crate::snapshot::Snapshot;
+    use crate::table_features::ColumnMappingMode;
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
     use crate::transaction::declarative::lookup::STAGED_FILE_LOOKUP_SCHEMA;
@@ -1596,6 +1664,7 @@ mod tests {
                 predicate: None,
                 files: Some(files),
                 whole_table: false,
+                ..Default::default()
             });
         }
         let winners = [(1, vec![json!({"commitInfo": {"operation": "WRITE"}})])];
@@ -1626,6 +1695,7 @@ mod tests {
             predicate: None,
             files: Some(files),
             whole_table: false,
+            ..Default::default()
         });
         let winners = [(1, vec![json!({"commitInfo": {"operation": "WRITE"}})])];
         let conflicted = conflict_after_winners(&url, &engine, &executor, txn, &winners)?;
@@ -1933,33 +2003,12 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn winner_file_changes_fails_on_a_partitioned_table() -> Result<()> {
-        let (url, _dir) = create_partitioned_table()?;
-        let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default().get_scoped();
-        let txn = declarative_append(&url, &engine)?;
-        let winners = [(
-            1,
-            vec![
-                commit_info(None),
-                add_json("letter=a/part-0.parquet", None, true),
-            ],
-        )];
-        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
-
-        let result = conflicted.winner_file_changes(&executor);
-
-        assert!(matches!(result, Err(KernelError::Unsupported(_))));
-        Ok(())
-    }
-
     /// A table partitioned by `letter`, with column mapping in name mode.
     fn create_partitioned_table() -> Result<(Url, TempDir)> {
         create_table_partitioned_by(StructField::nullable("letter", DataType::STRING), "letter")
     }
 
-    /// Creates a table with an `id` column and the field `partition`, partitioned by `column`.
+    /// Creates a table with the columns `id` and `partition`, partitioned by `partition`.
     fn create_table_partitioned_by(partition: StructField, column: &str) -> Result<(Url, TempDir)> {
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
@@ -1981,6 +2030,235 @@ mod tests {
         let url = Url::from_directory_path(tempdir.path())
             .map_err(|_| KernelError::generic("Temporary directory is not a file URL"))?;
         Ok((url, tempdir))
+    }
+
+    /// Returns the physical name of the `letter` column of the table at `url`.
+    fn letter_physical_name(url: &Url, engine: &SyncEngine) -> Result<String> {
+        let snapshot = Snapshot::builder_for(url.clone()).build(engine)?;
+        let physical = snapshot
+            .schema()
+            .field("letter")
+            .ok_or_else(|| KernelError::generic("The table has no `letter` column"))?
+            .physical_name(ColumnMappingMode::Name)
+            .to_string();
+        Ok(physical)
+    }
+
+    /// Returns the `letter` field of the `partition` struct of the first row of `batch`.
+    fn first_letter_of_partition(batch: &RecordBatch) -> Option<String> {
+        let partition = batch.column_by_name("partition").unwrap().as_struct();
+        let letter = partition
+            .column_by_name("letter")
+            .unwrap()
+            .as_string::<i32>();
+        letter.is_valid(0).then(|| letter.value(0).to_string())
+    }
+
+    #[test]
+    fn winner_file_changes_renames_the_partition_values_to_logical_names() -> Result<()> {
+        let (url, _dir) = create_partitioned_table()?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let physical = letter_physical_name(&url, &engine)?;
+        let winners = [(
+            1,
+            vec![
+                commit_info(None),
+                json!({"add": {
+                    "path": "letter=a/part-0.parquet",
+                    "partitionValues": {physical: "a"},
+                    "size": 1,
+                    "modificationTime": 1,
+                    "dataChange": true,
+                }}),
+            ],
+        )];
+        let txn = declarative_append(&url, &engine)?;
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_file_changes(&executor)?;
+        let partition_field = relation
+            .schema()
+            .field("partition")
+            .ok_or_else(|| KernelError::generic("The relation has no `partition` column"))?;
+        assert_eq!(
+            partition_field.data_type(),
+            &DataType::from(StructType::try_new([StructField::nullable(
+                "letter",
+                DataType::STRING
+            )])?)
+        );
+        let batch = execute_one_batch(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        let partition = batch.column_by_name("partition").unwrap().as_struct();
+        assert_eq!(partition.column_names(), vec!["letter"]);
+        assert_eq!(
+            partition
+                .column_by_name("letter")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "a"
+        );
+        Ok(())
+    }
+
+    /// A `dv_update` pair takes the partition values of its add, even when its remove has other
+    /// values.
+    #[test]
+    fn winner_file_changes_takes_the_partition_of_a_dv_update_from_its_add() -> Result<()> {
+        let (url, _dir) = create_partitioned_table()?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let physical = letter_physical_name(&url, &engine)?;
+        let path = "letter=a/part-0.parquet";
+        let winners = [(
+            1,
+            vec![
+                commit_info(None),
+                json!({"remove": {
+                    "path": path,
+                    "partitionValues": {physical.clone(): "b"},
+                    "dataChange": true,
+                    "deletionVector": dv_json(&inline_dv(&[1])?),
+                }}),
+                json!({"add": {
+                    "path": path,
+                    "partitionValues": {physical: "a"},
+                    "size": 1,
+                    "modificationTime": 1,
+                    "dataChange": true,
+                    "deletionVector": dv_json(&inline_dv(&[1, 2])?),
+                }}),
+            ],
+        )];
+        let txn = declarative_append(&url, &engine)?;
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_file_changes(&executor)?;
+        let batch = execute_one_batch(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(
+            strings(&batch, "change_kind"),
+            [Some("dv_update".to_string())]
+        );
+        assert_eq!(first_letter_of_partition(&batch), Some("a".to_string()));
+        Ok(())
+    }
+
+    /// A NULL partition value gives a NULL field, and the `partition` struct stays non-NULL.
+    #[test]
+    fn winner_file_changes_gives_a_null_field_for_a_null_partition_value() -> Result<()> {
+        let (url, _dir) = create_partitioned_table()?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let physical = letter_physical_name(&url, &engine)?;
+        let winners = [(
+            1,
+            vec![
+                commit_info(None),
+                json!({"add": {
+                    "path": "letter=a/part-0.parquet",
+                    "partitionValues": {physical: null},
+                    "size": 1,
+                    "modificationTime": 1,
+                    "dataChange": true,
+                }}),
+            ],
+        )];
+        let txn = declarative_append(&url, &engine)?;
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_file_changes(&executor)?;
+        let batch = execute_one_batch(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        let partition = batch.column_by_name("partition").unwrap().as_struct();
+        assert!(!partition.is_null(0));
+        assert_eq!(first_letter_of_partition(&batch), None);
+        Ok(())
+    }
+
+    /// A remove without `partitionValues` gives NULL fields, because no add supplies the values.
+    #[test]
+    fn winner_file_changes_gives_null_fields_for_a_remove_without_partition_values() -> Result<()> {
+        let (url, _dir) = create_partitioned_table()?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let winners = [(
+            1,
+            vec![
+                commit_info(None),
+                json!({"remove": {
+                    "path": "letter=a/part-0.parquet",
+                    "dataChange": true,
+                }}),
+            ],
+        )];
+        let txn = declarative_append(&url, &engine)?;
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_file_changes(&executor)?;
+        let batch = execute_one_batch(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(strings(&batch, "change_kind"), [Some("remove".to_string())]);
+        let partition = batch.column_by_name("partition").unwrap().as_struct();
+        assert!(!partition.is_null(0));
+        assert_eq!(first_letter_of_partition(&batch), None);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::utc_by_default(None, 1_704_096_000_000_000)]
+    #[case::scan_time_zone(Some("America/Los_Angeles"), 1_704_124_800_000_000)]
+    fn winner_file_changes_reads_offset_less_timestamps_in_the_scan_time_zone(
+        #[case] time_zone: Option<&str>,
+        #[case] expected_micros: i64,
+    ) -> Result<()> {
+        let (url, _dir) =
+            create_table_partitioned_by(StructField::nullable("ts", DataType::TIMESTAMP), "ts")?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+        let physical = snapshot
+            .schema()
+            .field("ts")
+            .ok_or_else(|| KernelError::generic("The table has no `ts` column"))?
+            .physical_name(ColumnMappingMode::Name)
+            .to_string();
+        let winners = [(
+            1,
+            vec![
+                commit_info(None),
+                json!({"add": {
+                    "path": "ts=2024-01-01 08:00:00/part-0.parquet",
+                    "partitionValues": {physical: "2024-01-01 08:00:00"},
+                    "size": 1,
+                    "modificationTime": 1,
+                    "dataChange": true,
+                }}),
+            ],
+        )];
+        let mut txn = declarative_append(&url, &engine)?;
+        let partition_value_options = match time_zone {
+            Some(zone) => MapToStructOptions::default().with_timestamp_timezone(zone),
+            None => MapToStructOptions::default(),
+        };
+        txn.reads(Reads {
+            partition_value_options,
+            ..Default::default()
+        });
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_file_changes(&executor)?;
+        let batch = execute_one_batch(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        let partition = batch.column_by_name("partition").unwrap().as_struct();
+        let ts = partition
+            .column_by_name("ts")
+            .unwrap()
+            .as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(ts.value(0), expected_micros);
+        Ok(())
     }
 
     /// The winner at version 1 of `table-with-dv-small` replaces a deletion vector, and its
