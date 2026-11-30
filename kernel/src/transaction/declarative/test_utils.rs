@@ -318,7 +318,7 @@ pub(super) fn create_test_table_with(
 }
 
 /// Starts a declarative append on the table at `url`, with `committer`.
-pub(super) fn declarative_append_with(
+pub(in crate::transaction) fn declarative_append_with(
     url: &Url,
     engine: &dyn Engine,
     committer: Box<dyn crate::committer::Committer>,
@@ -624,7 +624,7 @@ pub(in crate::transaction) fn dv_scalar(dv: &DeletionVectorDescriptor) -> Kernel
 }
 
 /// Asserts that the table at `url` has no commit file at `version`.
-pub(super) fn assert_no_version_written(url: &Url, version: u64) -> Result<()> {
+pub(in crate::transaction) fn assert_no_version_written(url: &Url, version: u64) -> Result<()> {
     let table_path = url
         .to_file_path()
         .map_err(|_| KernelError::generic("Table URL is not a file URL"))?;

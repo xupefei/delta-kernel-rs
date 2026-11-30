@@ -81,10 +81,10 @@ impl Transaction<UpdateTable, Declarative> {
     /// [`KernelError::Unsupported`].
     ///
     /// A [`CommitResult::Retryable`] result means that the attempt may have landed: an IO error
-    /// can occur after the commit file is written, or while Kernel lists the winners or reads
-    /// their facts. Retry the transaction that the result holds, because it keeps its `txnId`.
-    /// The retry must stage the same relations and reads, and keep each value that a setter adds
-    /// to the commit, for example domain metadata. Otherwise it returns
+    /// can occur after the commit file is written, or while Kernel lists the winners, reads their
+    /// facts or builds the table after them. Retry the transaction that the result holds, because
+    /// it keeps its `txnId`. The retry must stage the same relations and reads, and keep each value
+    /// that a setter adds to the commit, for example domain metadata. Otherwise it returns
     /// [`KernelError::InvalidTransactionState`] before any write. After an IO error in the
     /// discovery, the retry conflicts at the same version and runs the discovery again.
     ///

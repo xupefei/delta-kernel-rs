@@ -14,10 +14,13 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use url::Url;
 
+use super::conflict::DeclarativeConflict;
+use super::rebase_state::rebase_settings;
 use super::test_utils::{
-    assert_no_version_written, commit_actions, create_test_table, create_test_table_with,
-    declarative_append, declarative_append_with, deleted_rows, imperative_append, inline_dv,
-    removes_ref, stage_add, stage_deleted_rows, stage_new_dv, stage_scan_rows,
+    assert_error_containing, assert_no_version_written, commit_actions, create_test_table,
+    create_test_table_with, declarative_append, declarative_append_with, deleted_rows,
+    imperative_append, inline_dv, removes_ref, stage_add, stage_deleted_rows, stage_new_dv,
+    stage_scan_rows,
 };
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::committer::{
@@ -25,15 +28,20 @@ use crate::committer::{
 };
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
+use crate::expressions::column_name;
 use crate::object_store::local::LocalFileSystem;
 use crate::plans::RelationRef;
 use crate::schema::schema_ref;
 use crate::snapshot::Snapshot;
 use crate::transaction::data_layout::DataLayout;
-use crate::transaction::{CommitFailure, CommitResult, Declarative, Transaction, UpdateTable};
+use crate::transaction::{
+    CommitFailure, CommitOperation, CommitResult, ConflictedTransaction, Declarative, Transaction,
+    TransactionState, UpdateTable, UpdateTableOperation,
+};
 use crate::unit_test_utils::{assert_result_error_with_message, copy_test_table};
 use crate::{
-    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result, Version,
+    Engine, Error, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result,
+    Version,
 };
 
 /// A committer that implements only `commit`. Its declarative commits use the trait's default
@@ -616,5 +624,171 @@ fn row_delete_of_a_file_that_a_winner_changed_commits_on_the_rebuilt_transaction
         .unwrap_committed();
 
     assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 3, 5, 7]);
+    Ok(())
+}
+
+/// Rebases `conflicted` with the settings of its transaction, as a rebase of T does.
+fn rebase_settings_of(
+    conflicted: ConflictedTransaction<UpdateTable, Declarative>,
+) -> Result<(TransactionState, Declarative)> {
+    let ConflictedTransaction {
+        transaction:
+            Transaction {
+                state,
+                staged_data_changes,
+                ..
+            },
+        conflict,
+        ..
+    } = conflicted;
+    let DeclarativeConflict { latest, .. } = conflict;
+    rebase_settings(state, staged_data_changes, latest?)
+}
+
+/// Commits a winner at `version` that sets the clustering columns to `columns`.
+fn commit_clustering_winner(url: &Url, version: Version, columns: &[&str]) -> Result<()> {
+    let configuration = json!({"clusteringColumns": [columns], "domainName": "delta.clustering"});
+    let body = json!({"domainMetadata": {
+        "domain": "delta.clustering",
+        "configuration": configuration.to_string(),
+        "removed": false,
+    }});
+    let store = LocalFileSystem::new();
+    block_on(add_commit(url.as_str(), &store, version, body.to_string()))
+        .map_err(|e| KernelError::generic(e.to_string()))?;
+    Ok(())
+}
+
+#[test]
+fn rebase_with_settings_starts_on_the_latest_snapshot_and_commits() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let stale = stage_row_deletes_of_f(&url, &engine, &executor)?;
+    let operation: CommitOperation = stale.state.operation.clone();
+    let txn_id = stale.state.txn_id.clone();
+    let commit_timestamp = stale.state.commit_timestamp;
+    commit_f_deletion_vector(&url, &engine, &executor, &[2, 3])?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    let (state, _staged) = rebase_settings_of(conflicted)?;
+    assert_eq!(state.read_snapshot()?.version(), 3);
+    assert_eq!(state.operation, operation);
+    assert_eq!(state.engine_info, "test-engine");
+    assert!(state.data_change);
+    assert_eq!(state.txn_id, txn_id);
+    assert_eq!(state.commit_timestamp, commit_timestamp);
+
+    // The rebased transaction stages nothing, so the deletions of the winner stay as they are.
+    let mut rebased =
+        Transaction::<UpdateTable, Declarative>::with_staging(state, Declarative::default());
+    let stats_schema = rebased.stats_schema()?;
+    rebased.add_files_ref(stage_add(&executor, &stats_schema, "g", 10, Some(10))?);
+    let committed = rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    assert_eq!(committed.commit_version(), 4);
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 3]);
+    Ok(())
+}
+
+#[test]
+fn rebase_drops_the_non_file_changes() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let stale = stage_row_deletes_of_f(&url, &engine, &executor)?
+        .with_domain_metadata("test.domain".to_string(), "{}".to_string())
+        .with_transaction_id("test-app".to_string(), 7)
+        .with_operation_metrics([("numDeletedRows", Some("2"))]);
+    commit_f_deletion_vector(&url, &engine, &executor, &[2, 3])?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    let (state, staged) = rebase_settings_of(conflicted)?;
+    assert!(state.user_domain_metadata_additions.is_empty());
+    assert!(state.set_transactions.is_empty());
+    assert!(state.operation_metrics.is_none());
+    let rebased = Transaction::<UpdateTable, Declarative>::with_staging(state, staged);
+    assert_eq!(rebased.staged_data_changes.row_deletes.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn rebase_rejects_a_transaction_that_changes_table_properties() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let mut stale = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_table_properties_added([("delta.checkpointInterval", "5")])
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    stale.ack_row_tracking_preservation();
+    stale.delete_rows_ref(stage_deleted_rows(&executor, "f", &[5, 7])?);
+    commit_f_deletion_vector(&url, &engine, &executor, &[2, 3])?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    assert_error_containing(
+        rebase_settings_of(conflicted),
+        |error| matches!(error, Error::Kernel(KernelError::Unsupported(_))),
+        "cannot apply a schema, table property or protocol change",
+    )
+}
+
+#[test]
+fn rebase_reads_the_clustering_columns_of_the_latest_snapshot() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = create_test_table_with(
+        schema_ref! { nullable "id": LONG, nullable "tag": STRING },
+        DataLayout::clustered(["id"]),
+        &[],
+    )?;
+    let stale = declarative_append(&url, &engine)?
+        .with_domain_metadata("test.domain".to_string(), "{}".to_string());
+    let before = stale.state.physical_clustering_columns.clone();
+    assert_eq!(before, Some(vec![column_name!("id")]));
+    commit_clustering_winner(&url, 1, &["tag"])?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    let (state, _staged) = rebase_settings_of(conflicted)?;
+    assert_eq!(
+        state.physical_clustering_columns,
+        Some(vec![column_name!("tag")])
+    );
+    Ok(())
+}
+
+#[test]
+fn rebase_keeps_the_non_file_changes() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    let stale = stage_row_deletes_of_f(&url, &engine, &executor)?
+        .with_domain_metadata("test.domain".to_string(), "{}".to_string())
+        .with_transaction_id("test-app".to_string(), 7)
+        .with_operation_metrics([("numDeletedRows", Some("2"))]);
+    let before = stale.fingerprint();
+    commit_f_deletion_vector(&url, &engine, &executor, &[2, 3])?;
+    let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+
+    let (state, staged) = conflicted.rebase(None)?;
+    assert!(!state.user_domain_metadata_additions.is_empty());
+    assert!(!state.set_transactions.is_empty());
+    assert!(state.operation_metrics.is_some());
+    let rebased = Transaction::<UpdateTable, Declarative>::with_staging(state, staged);
+    assert_eq!(rebased.staged_data_changes.row_deletes.len(), 1);
+    assert_eq!(rebased.fingerprint(), before);
     Ok(())
 }

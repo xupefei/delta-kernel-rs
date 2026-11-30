@@ -767,6 +767,16 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         }
     }
 
+    /// Returns a transaction with `state` and the staged changes `staged_data_changes`.
+    #[cfg(feature = "declarative-plans")]
+    fn with_staging(state: TransactionState, staged_data_changes: MODE) -> Self {
+        Self {
+            state,
+            staged_data_changes,
+            _state: PhantomType::default(),
+        }
+    }
+
     /// Validate that the transaction is eligible to be marked as a blind append.
     ///
     /// Note: Domain metadata additions/removals are allowed; blind append only constrains
@@ -1017,8 +1027,9 @@ pub struct PostCommitStats {
 /// - [`CommitResult::Committed`]: the transaction was successfully committed. [PostCommitStats] and
 ///   in the future a post-commit snapshot can be obtained from the committed transaction.
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
-///   transcation must be rebased before retrying. (currently no rebase APIs exist, caller must
-///   create new txn)
+///   transaction must be rebased before retrying. A declarative transaction is rebased with
+///   `ConflictedTransaction::resolve`. An imperative transaction has no rebase API yet, so the
+///   caller creates a new transaction.
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
 ///   transaction can be retried without rebasing. A declarative retry must stage the same changes,
 ///   because an earlier attempt may have landed. See [`Transaction::commit_declarative`].
@@ -1143,7 +1154,8 @@ impl CommittedTransaction {
 }
 
 /// This is the result of a conflicted [Transaction]. One can retrieve the [conflict version] from
-/// this struct. In the future a rebase API will be provided (issue #1389).
+/// this struct. A declarative conflict is rebased with `ConflictedTransaction::resolve`. An
+/// imperative transaction has no rebase API yet (issue #1389).
 ///
 /// A declarative transaction also keeps the winning commits after its read version. With the
 /// `declarative-plans` feature, `winning_commits()` returns them.
@@ -1151,8 +1163,9 @@ impl CommittedTransaction {
 /// [conflict version]: Self::conflict_version
 #[derive(Debug)]
 pub struct ConflictedTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
-    // TODO: remove after rebase APIs
-    #[allow(dead_code)]
+    // Imperative transactions have no rebase API yet (issue #1389). Only the declarative rebase
+    // and the declarative `ConflictView` read it. Both need the `declarative-plans` feature.
+    #[cfg_attr(not(feature = "declarative-plans"), allow(dead_code))]
     transaction: Transaction<STATE, MODE>,
     conflict_version: Version,
     // The field exists with the `declarative-plans` feature. Imperative transactions store `()`.

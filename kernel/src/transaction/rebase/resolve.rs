@@ -8,16 +8,17 @@ mod contract;
 use self::contract::ensure_contract;
 use crate::plans::{Operation, PlanBuilder, RelationRef, ScopedPlanExecutor};
 use crate::schema::SchemaRef;
+use crate::transaction::conflict_view::ConflictView;
 use crate::transaction::occ::{CheckOutcome, FileCheckPlans, check_winners, ensure_checkable};
 use crate::transaction::rebase::{
     CONFLICT_VIOLATIONS_SCHEMA, ConflictChecks, DV_MERGES_SCHEMA, DeleteDelete, Rebase,
 };
-use crate::transaction::{ConflictedTransaction, Declarative, UpdateTable};
+use crate::transaction::{ConflictedTransaction, Declarative, Transaction, UpdateTable};
 use crate::{KernelError, KernelResult, Result};
 
 impl ConflictedTransaction<UpdateTable, Declarative> {
-    /// Checks this transaction against the winning commits. It returns [`Rebase::Failed`] for the
-    /// first failed check.
+    /// Checks this transaction against the winning commits, and returns it on the latest snapshot
+    /// when no check fails.
     ///
     /// Before step 1, `resolve` applies the guards of base conflict detection to T, for any
     /// `checks`. It also refuses any plan of `merge_domains`, even an empty one. Then it runs
@@ -29,11 +30,18 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     ///    The least winner version fails first, then read-append, read-delete and delete-delete. A
     ///    violation returns [`Rebase::Failed`].
     /// 3. The contract of [`ConflictChecks::delete_delete`]. Each row of
-    ///    `ConflictView::file_conflicts` must be a violation of the same version and file, or a
+    ///    [`ConflictView::file_conflicts`] must be a violation of the same version and file, or a
     ///    merge of its file. Each merged file must have a row of `file_conflicts`, be mergeable in
     ///    each of its rows, and appear once.
+    /// 4. This transaction on the latest snapshot. It keeps its settings, its `txnId`, its commit
+    ///    timestamp, its staged changes and its non-file changes, such as domain metadata and
+    ///    `txn` versions. When it staged read files, its read files are those of
+    ///    [`ConflictView::txn_read_files`]. The column-default, CHECK-constraint and
+    ///    generated-column acknowledgements are not kept. The connector acknowledges them again.
+    ///    A transaction that provided a row-tracking high-water mark is refused.
     ///
-    /// When no step fails, `resolve` returns `KernelError::Unsupported`. It does not rebase T.
+    /// Commit the result with [`Transaction::commit_declarative`] and the same executor scope. If
+    /// another winner commits first, that commit returns `Conflicted` again.
     ///
     /// # Errors
     ///
@@ -50,6 +58,17 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     /// - `KernelError::Unsupported` when a winner removes the `delta.rowTracking` domain.
     /// - `KernelError::Generic` when a winner writes `delta.rowTracking` without a readable
     ///   high-water mark.
+    /// - `KernelError::Unsupported` when T provided a row-tracking high-water mark.
+    /// - The error of building the latest snapshot, when the conflict kept one. `resolve` returns
+    ///   it with the same kind.
+    /// - `KernelError::Unsupported` when the latest snapshot has a writer version, a writer feature
+    ///   or a column invariant that Kernel does not support.
+    /// - `KernelError::InvalidProtocol` when the latest snapshot has CHECK constraints but does not
+    ///   support the `checkConstraints` writer feature.
+    /// - A schema error when a generated column of the latest snapshot has an expression that is
+    ///   not a string.
+    /// - `KernelError::Unsupported` when T changes the schema, the table properties or the
+    ///   protocol. Kernel cannot apply those changes to another snapshot.
     /// - `KernelError::Unsupported` when `merge_domains` returns a plan, or when `delete_delete`
     ///   merges a file that passes the contract of step 3.
     /// - `KernelError::InvalidTransactionState` when the answer of a check breaks the contract of
@@ -108,10 +127,26 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
         ensure_contract(&self, ex, violations, merges.clone())?;
         // The contract runs first, so a breach is reported before a merge is refused.
         ensure_no_merges(merges, ex)?;
-        Err(KernelError::unsupported(
-            "A rebase of a transaction that passes every check is not supported",
-        )
-        .into())
+        if self
+            .transaction
+            .state
+            .provided_row_tracking_high_water_mark
+            .is_some()
+        {
+            return Err(KernelError::unsupported(
+                "A rebase cannot keep a provided row-tracking high-water mark",
+            )
+            .into());
+        }
+
+        let read_files = if self.txn().has_read_files() {
+            Some(self.txn_read_files(ex)?)
+        } else {
+            None
+        };
+        let (state, staged) = self.rebase(read_files)?;
+        let rebased = Transaction::with_staging(state, staged);
+        Ok(Rebase::Rebased(Box::new(rebased)))
     }
 }
 

@@ -3,6 +3,7 @@
 //! The checks are [`FileLevelChecks`], or a [`SetChecks`] that answers with the plans of the test.
 
 use std::cell::Cell;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use rstest::rstest;
@@ -12,15 +13,17 @@ use super::{CONFLICT_VERSION, Scenario, base_table, conflict_for, scenario_spec,
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
 use crate::plans::{Operation, Plan, PlanExecutor, PlanResult, RelationRef, ScopedPlanExecutor};
 use crate::schema::{DataType, StructField, StructType, schema_ref};
-use crate::transaction::FILE_ID_SCHEMA;
 use crate::transaction::declarative::test_utils::{
-    assert_error_containing, declarative_append, stage_deleted_rows, stage_new_dv, stage_scan_rows,
+    ConflictCommitter, assert_error_containing, assert_no_version_written, commit_actions,
+    create_test_table, declarative_append, declarative_append_with, deleted_rows,
+    stage_deleted_rows, stage_new_dv, stage_scan_rows,
 };
 use crate::transaction::occ::{Conflict, ConflictKind, FileLevelChecks, OccCheck, WinnerRule};
 use crate::transaction::rebase::{
     CONFLICT_VIOLATIONS_SCHEMA, ConflictChecks, DV_MERGES_SCHEMA, DeleteDelete,
     MERGED_DOMAINS_SCHEMA, Rebase,
 };
+use crate::transaction::{CommitResult, FILE_ID_SCHEMA};
 use crate::unit_test_utils::metadata_action;
 use crate::{KernelResult, SchemaRef};
 
@@ -152,6 +155,18 @@ fn failed(result: Result<Rebase>) -> Result<Conflict> {
     match result? {
         Rebase::Failed(conflict) => Ok(conflict),
         Rebase::Rebased(_) => Err(KernelError::generic("Expected a failed rebase").into()),
+    }
+}
+
+/// Returns the transaction of a `Rebase::Rebased`, or an error for another result.
+fn rebased_txn(result: Result<Rebase>) -> Result<Transaction<UpdateTable, Declarative>> {
+    match result? {
+        Rebase::Rebased(transaction) => Ok(*transaction),
+        Rebase::Failed(conflict) => Err(KernelError::generic(format!(
+            "Expected a rebase, got a conflict at version {}",
+            conflict.version()
+        ))
+        .into()),
     }
 }
 
@@ -742,7 +757,7 @@ fn resolve_fails_a_winner_that_removes_a_file_t_read() -> Result<()> {
 }
 
 #[test]
-fn resolve_returns_unsupported_for_a_clean_blind_append() -> Result<()> {
+fn resolve_rebases_past_a_blind_append_under_write_serializable() -> Result<()> {
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
     let (url, _dir) = base_table(&engine, &executor)?;
@@ -752,10 +767,69 @@ fn resolve_returns_unsupported_for_a_clean_blind_append() -> Result<()> {
     write_winners(&url, &[blind_append_winner(4, "h")]);
     let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
 
+    let rebased = rebased_txn(conflicted.resolve(&FileLevelChecks, &executor))?;
+
+    let committed = rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    assert_eq!(committed.commit_version(), 5);
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 5, 7]);
+    Ok(())
+}
+
+/// A provided row-tracking mark makes `resolve` refuse T, although no winner moves the mark.
+#[test]
+fn resolve_refuses_a_provided_mark_on_a_clean_answer() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    write_isolation_level(&url, 3, Some("WriteSerializable"))?;
+    let txn = stage_t(&url, &engine, &executor, false)?.with_row_tracking_high_water_mark(25)?;
+    write_winners(&url, &[blind_append_winner(4, "h")]);
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+
     assert_unsupported(
         conflicted.resolve(&FileLevelChecks, &executor),
-        "A rebase of a transaction that passes every check is not supported",
+        "A rebase cannot keep a provided row-tracking high-water mark",
     )
+}
+
+#[test]
+fn rebased_attempt_that_lands_is_committed_once_on_retry() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    write_isolation_level(&url, 3, Some("WriteSerializable"))?;
+    let committer = ConflictCommitter::new(false, false);
+    let armed = committer.io_error_after_write.clone();
+    let mut stale = declarative_append_with(&url, &engine, Box::new(committer))?;
+    stale.ack_row_tracking_preservation();
+    stale.delete_rows_ref(stage_deleted_rows(&executor, "f", &[5, 7])?);
+    stale.reads(Reads {
+        predicate: None,
+        files: Some(stage_read_files(&executor, &["f"])?),
+        whole_table: false,
+        partition_value_options: MapToStructOptions::default(),
+    });
+    let txn_id = stale.state.txn_id.clone();
+    write_winners(&url, &[blind_append_winner(4, "h")]);
+    let conflicted = into_conflicted(stale.commit_declarative(&engine, &executor)?)?;
+    let rebased = rebased_txn(conflicted.resolve(&FileLevelChecks, &executor))?;
+
+    // The rebased attempt lands at version 5, and then reports an IO error.
+    armed.store(true, Ordering::SeqCst);
+    let CommitResult::Retryable(retryable) = rebased.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a retryable commit").into());
+    };
+    let committed = retryable
+        .transaction
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(committed.commit_version(), 5);
+    assert_eq!(commit_actions(&url, 5, "commitInfo")?[0]["txnId"], txn_id);
+    assert_eq!(deleted_rows(&url, &engine, "f")?, vec![2, 5, 7]);
+    assert_no_version_written(&url, 6)
 }
 
 /// The guard applies to every check, not only to `FileLevelChecks`. This test uses a check that
@@ -797,6 +871,98 @@ fn resolve_in_another_scope_fails_with_the_executor_error() -> Result<()> {
         |error| matches!(error, Error::Kernel(KernelError::Generic(_))),
         "unknown relation id",
     )
+}
+
+/// The rebased transaction keeps the read files of T. A later winner that removes one of them
+/// fails the next conflict.
+#[test]
+fn rebased_transaction_keeps_its_read_files_for_a_later_conflict() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = base_table(&engine, &executor)?;
+    write_isolation_level(&url, 3, Some("WriteSerializable"))?;
+    let txn = stage_t(&url, &engine, &executor, false)?;
+    write_winners(&url, &[blind_append_winner(4, "h")]);
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let rebased = rebased_txn(conflicted.resolve(&FileLevelChecks, &executor))?;
+
+    let files = rebased
+        .staged_data_changes
+        .reads
+        .as_ref()
+        .and_then(|reads| reads.files.clone())
+        .ok_or_else(|| KernelError::generic("The rebased transaction has no read files"))?;
+    assert_eq!(file_ids(&executor, files)?, vec!["f".to_string()]);
+
+    write_winners(
+        &url,
+        &[(
+            5,
+            vec![
+                json!({"commitInfo": {"operation": "DELETE"}}),
+                remove_json("f", None, true),
+            ],
+        )],
+    );
+    let conflicted = into_conflicted(rebased.commit_declarative(&engine, &executor)?)?;
+
+    let conflict = failed(conflicted.resolve(&FileLevelChecks, &executor))?;
+
+    assert_eq!(conflict.version(), 5);
+    assert_eq!(conflict.kind(), ConflictKind::Occ(OccCheck::ReadDelete));
+    Ok(())
+}
+
+/// The rebased transaction commits the domains and the `txn` version of T.
+#[test]
+fn rebased_transaction_commits_its_domain_and_txn_changes() -> Result<()> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = create_test_table(&[("delta.enableRowTracking", "true")])?;
+    // Version 1 sets the domain that T removes.
+    write_winners(
+        &url,
+        &[(
+            1,
+            vec![
+                json!({"commitInfo": {"operation": "SET TBLPROPERTIES"}}),
+                json!({"domainMetadata": {"domain": "r", "configuration": "{}", "removed": false}}),
+            ],
+        )],
+    );
+    let mut txn = declarative_append(&url, &engine)?
+        .with_domain_metadata("d".to_string(), "{}".to_string())
+        .with_domain_metadata_removed("r".to_string())
+        .with_transaction_id("app".to_string(), 7);
+    txn.ack_row_tracking_preservation();
+    write_winners(
+        &url,
+        &[(2, vec![json!({"commitInfo": {"operation": "WRITE"}})])],
+    );
+    let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
+    let rebased = rebased_txn(conflicted.resolve(&FileLevelChecks, &executor))?;
+
+    let committed = rebased
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(committed.commit_version(), 3);
+    let domains = commit_actions(&url, 3, "domainMetadata")?;
+    let removed = domains
+        .iter()
+        .find(|action| action["domain"] == "r")
+        .ok_or_else(|| KernelError::generic("The commit has no removal of domain r"))?;
+    assert_eq!(removed["removed"], json!(true));
+    let added = domains
+        .iter()
+        .find(|action| action["domain"] == "d")
+        .ok_or_else(|| KernelError::generic("The commit has no domain d"))?;
+    assert_eq!(added["removed"], json!(false));
+    let txns = commit_actions(&url, 3, "txn")?;
+    assert_eq!(txns.len(), 1);
+    assert_eq!(txns[0]["appId"], json!("app"));
+    assert_eq!(txns[0]["version"], json!(7));
+    Ok(())
 }
 
 /// The `ConflictChecks` method whose plan has the wrong schema.
