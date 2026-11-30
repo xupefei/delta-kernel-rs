@@ -23,7 +23,7 @@ use super::prefix_sum::eval_prefix_sum;
 use super::storage::SyncStorageHandler;
 use super::{put_bytes, read_files_arrow};
 use crate::actions::deletion_vector::{
-    DeletionVectorDescriptor, check_bitmap_positions, encode_bitmap_data,
+    DeletionVectorDescriptor, check_bitmap_positions, encode_bitmap_data, read_dv_file,
 };
 use crate::actions::visitors::visit_deletion_vector_at;
 use crate::arrow::array::{
@@ -480,10 +480,12 @@ impl SyncPlanExecutor {
             .map(|batch| {
                 validate_input_batch(batch, &arrow_input_schema, Some(&load.dv_column))?;
                 let mut encoded = Vec::with_capacity(batch.num_rows());
+                // Descriptors in one batch often share a file, so each file is read once.
+                let mut files = HashMap::new();
                 for descriptor in dv_descriptors(batch, &load.dv_column)? {
                     let bitmap = match &descriptor {
                         Some(descriptor) => {
-                            read_checked_dv(descriptor, &storage, &load.table_root)?
+                            read_checked_dv(descriptor, &storage, &load.table_root, &mut files)?
                         }
                         None => RoaringTreemap::new(),
                     };
@@ -858,19 +860,22 @@ fn append_column(batch: &RecordBatch, field: Field, column: ArrayRef) -> KernelR
     Ok(RecordBatch::try_new(Arc::new(output_schema), columns)?)
 }
 
-/// Reads the inline `descriptor` and checks that its bitmap holds as many rows as the
-/// descriptor's `cardinality` and that no position is above `i64::MAX`.
+/// Reads `descriptor` and checks that its bitmap holds as many rows as the descriptor's
+/// `cardinality` and that no position is above `i64::MAX`.
 fn read_checked_dv(
     descriptor: &DeletionVectorDescriptor,
     storage: &Arc<dyn StorageHandler>,
     table_root: &Url,
+    files: &mut HashMap<Url, Bytes>,
 ) -> KernelResult<RoaringTreemap> {
-    if descriptor.absolute_path(table_root)?.is_some() {
-        return Err(KernelError::unsupported(
-            "SyncPlanExecutor LoadDeletionVectors with file deletion vectors",
-        ));
-    }
-    let bitmap = descriptor.read(storage.clone(), table_root)?;
+    let bitmap = descriptor.read_with_file(table_root, |path| {
+        if let Some(bytes) = files.get(path) {
+            return Ok(bytes.clone());
+        }
+        let bytes = read_dv_file(storage.as_ref(), path)?;
+        files.insert(path.clone(), bytes.clone());
+        Ok(bytes)
+    })?;
     check_bitmap_positions(&bitmap)?;
     if i64::try_from(bitmap.len()).ok() != Some(descriptor.cardinality) {
         return Err(KernelError::deletion_vector(format!(
@@ -1047,7 +1052,10 @@ mod tests {
 
     use super::*;
     use crate::actions::deletion_vector::{
-        DeletionVectorDescriptor, DeletionVectorStorageType, parse_bitmap_data,
+        DeletionVectorDescriptor, DeletionVectorPath, DeletionVectorStorageType, parse_bitmap_data,
+    };
+    use crate::actions::deletion_vector_writer::{
+        DeletionVectorWriteResult, KernelDeletionVector, StreamingDeletionVectorWriter,
     };
     use crate::arrow::array::{AsArray, Int32Array, StructArray};
     use crate::arrow::buffer::{BooleanBuffer, NullBuffer};
@@ -2275,6 +2283,37 @@ mod tests {
         .unwrap()
     }
 
+    /// Writes one DV per entry of `rows` into the file at `path`, in order, and returns each
+    /// write result. All DVs share the file, so each result carries its own offset.
+    fn write_dvs(path: &Url, rows: &[&[u64]]) -> KernelResult<Vec<DeletionVectorWriteResult>> {
+        let mut bytes = Vec::new();
+        let mut writer = StreamingDeletionVectorWriter::new(&mut bytes);
+        let results = rows
+            .iter()
+            .map(|indexes| {
+                let mut dv = KernelDeletionVector::new();
+                dv.add_deleted_row_indexes(indexes.iter().copied());
+                writer.write_deletion_vector(dv)
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        writer.finalize()?;
+        std::fs::write(path.to_file_path().unwrap(), bytes)?;
+        Ok(results)
+    }
+
+    /// Returns a new temporary table root and a random DV file path under it. Keep the returned
+    /// `TempDir` alive while the test reads the files.
+    fn temp_dv_table() -> KernelResult<(tempfile::TempDir, Url, DeletionVectorPath)> {
+        let dir = tempfile::tempdir()?;
+        let table_root = Url::from_directory_path(dir.path()).unwrap();
+        let dv_path = DeletionVectorPath::new_with_uuid(
+            table_root.clone(),
+            String::new(),
+            uuid::Uuid::new_v4(),
+        );
+        Ok((dir, table_root, dv_path))
+    }
+
     /// Runs a [`LoadDeletionVectors`] plan over one row per descriptor and returns each row's
     /// bitmap.
     fn load_bitmaps(
@@ -2366,6 +2405,26 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn load_deletion_vectors_reads_relative_dvs_at_distinct_offsets() -> KernelResult<()> {
+        let (_dir, table_root, dv_path) = temp_dv_table()?;
+        let results = write_dvs(&dv_path.absolute_path()?, &[&[0, 9], &[2, 3, 4]])?;
+        assert_ne!(results[0].offset, results[1].offset);
+        let descriptors = results
+            .into_iter()
+            .map(|result| Scalar::from(result.to_descriptor(&dv_path)))
+            .collect();
+        let bitmaps = load_bitmaps(&table_root, descriptors)?;
+        assert_eq!(
+            bitmaps,
+            vec![
+                RoaringTreemap::from_iter([0, 9]),
+                RoaringTreemap::from_iter([2, 3, 4]),
+            ]
+        );
+        Ok(())
+    }
+
     /// The node output is built with `from_iter_values`, which panics past `i32::MAX` bytes. The
     /// node runs this check first, so a batch above the limit fails with an error.
     #[test]
@@ -2377,6 +2436,83 @@ mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("LoadDeletionVectors"), "{err}");
+    }
+
+    #[test]
+    fn load_deletion_vectors_reads_absolute_dv_at_offset() -> KernelResult<()> {
+        let (_dir, table_root, dv_path) = temp_dv_table()?;
+        let file = dv_path.absolute_path()?;
+        let results = write_dvs(&file, &[&[0, 9], &[2, 3, 4]])?;
+        let second = &results[1];
+        let dv = DeletionVectorDescriptor::try_new(
+            DeletionVectorStorageType::PersistedAbsolute,
+            file.to_string(),
+            Some(second.offset),
+            second.size_in_bytes,
+            second.cardinality,
+        )?;
+        let bitmaps = load_bitmaps(&table_root, vec![Scalar::from(dv)])?;
+        assert_eq!(bitmaps, vec![RoaringTreemap::from_iter([2, 3, 4])]);
+        Ok(())
+    }
+
+    #[test]
+    fn load_deletion_vectors_reads_table_with_dv_small() -> KernelResult<()> {
+        let table_root = Url::from_directory_path(
+            std::fs::canonicalize("./tests/data/table-with-dv-small/").unwrap(),
+        )
+        .unwrap();
+        let dv = DeletionVectorDescriptor::try_new(
+            DeletionVectorStorageType::PersistedRelative,
+            "vBn[lx{q8@P<9BNH/isA",
+            Some(1),
+            36,
+            2,
+        )?;
+        let bitmaps = load_bitmaps(&table_root, vec![Scalar::from(dv)])?;
+        // Matches the positions that `test_deletion_vector_read` expects for this table.
+        assert_eq!(bitmaps, vec![RoaringTreemap::from_iter([0, 9])]);
+        Ok(())
+    }
+
+    #[test]
+    fn load_deletion_vectors_rejects_bad_crc() -> KernelResult<()> {
+        let (_dir, table_root, dv_path) = temp_dv_table()?;
+        let file = dv_path.absolute_path()?;
+        let results = write_dvs(&file, &[&[1, 2]])?;
+        let path = file.to_file_path().unwrap();
+        let mut bytes = std::fs::read(&path)?;
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&path, bytes)?;
+        let dv = results[0].clone().to_descriptor(&dv_path);
+        let result = load_bitmaps(&table_root, vec![Scalar::from(dv)]);
+        let err = result.as_ref().unwrap_err();
+        assert!(
+            matches!(err.without_backtrace(), KernelError::DeletionVector(_)),
+            "expected DeletionVector error, got {err}"
+        );
+        assert_result_error_with_message(result, "CRC32 checksum mismatch");
+        Ok(())
+    }
+
+    #[test]
+    fn load_deletion_vectors_rejects_missing_file() -> KernelResult<()> {
+        let (_dir, table_root, dv_path) = temp_dv_table()?;
+        let dv = DeletionVectorDescriptor::try_new(
+            DeletionVectorStorageType::PersistedRelative,
+            dv_path.encoded_relative_path(),
+            Some(1),
+            8,
+            1,
+        )?;
+        let result = load_bitmaps(&table_root, vec![Scalar::from(dv)]);
+        let err = result.as_ref().unwrap_err();
+        assert!(
+            matches!(err.without_backtrace(), KernelError::FileNotFound(_)),
+            "expected FileNotFound, got {err}"
+        );
+        Ok(())
     }
 
     /// Tests whether a [`KernelError`] has the expected variant.
@@ -2736,6 +2872,20 @@ mod tests {
             vec![vec![metadata_row]],
         )?;
         assert_eq!(bitmaps, vec![RoaringTreemap::from_iter([3, 4])]);
+        Ok(())
+    }
+
+    #[test]
+    fn load_deletion_vectors_reads_relative_dv_with_random_prefix() -> KernelResult<()> {
+        let (dir, table_root, _) = temp_dv_table()?;
+        let prefix = "ab";
+        std::fs::create_dir(dir.path().join(prefix))?;
+        let dv_path = DeletionVectorPath::new(table_root.clone(), prefix.to_string());
+        let results = write_dvs(&dv_path.absolute_path()?, &[&[5, 6]])?;
+        let descriptor = results[0].clone().to_descriptor(&dv_path);
+        assert!(descriptor.path_or_inline_dv.starts_with(prefix));
+        let bitmaps = load_bitmaps(&table_root, vec![Scalar::from(descriptor)])?;
+        assert_eq!(bitmaps, vec![RoaringTreemap::from_iter([5, 6])]);
         Ok(())
     }
 }

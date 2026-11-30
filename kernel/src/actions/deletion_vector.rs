@@ -537,6 +537,16 @@ impl DeletionVectorDescriptor {
         storage: Arc<dyn StorageHandler>,
         parent: &Url,
     ) -> KernelResult<RoaringTreemap> {
+        self.read_with_file(parent, |path| read_dv_file(storage.as_ref(), path))
+    }
+
+    /// Reads a DV like [`Self::read`], but takes the bytes of a persisted file from `read_file`.
+    /// The caller can reuse the bytes of a file that several descriptors share.
+    pub(crate) fn read_with_file(
+        &self,
+        parent: &Url,
+        read_file: impl FnOnce(&Url) -> KernelResult<Bytes>,
+    ) -> KernelResult<RoaringTreemap> {
         match self.absolute_path(parent)? {
             None => {
                 let byte_slice = z85::decode(&self.path_or_inline_dv)
@@ -558,12 +568,7 @@ impl DeletionVectorDescriptor {
                     ))
                 );
 
-                let dv_data = storage
-                    .read_files(vec![(path.clone(), None)])?
-                    .next()
-                    .ok_or(KernelError::missing_data(format!(
-                        "No deletion vector data for {path}"
-                    )))??;
+                let dv_data = read_file(&path)?;
                 let dv_data_len = dv_data.len();
 
                 self.validate_framing(&dv_data, &path)?;
@@ -697,6 +702,16 @@ impl DeletionVectorDescriptor {
 
 /// Factory function to create a CRC-32 instance using the ISO HDLC algorithm.
 /// This ensures consistent CRC algorithm usage for deletion vectors.
+/// Reads the whole file at `path`, which holds one or more DVs.
+pub(crate) fn read_dv_file(storage: &dyn StorageHandler, path: &Url) -> KernelResult<Bytes> {
+    storage
+        .read_files(vec![(path.clone(), None)])?
+        .next()
+        .ok_or(KernelError::missing_data(format!(
+            "No deletion vector data for {path}"
+        )))?
+}
+
 pub(crate) fn create_dv_crc32() -> Crc<u32> {
     Crc::<u32>::new(&CRC_32_ISO_HDLC)
 }
