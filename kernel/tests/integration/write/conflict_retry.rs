@@ -110,8 +110,8 @@ async fn commit_append_with_retries(
     Err("the append did not commit in 3 attempts".into())
 }
 
-/// The engine's own conflict check: a blind append conflicts only with a winner that changes the
-/// metadata or the protocol.
+/// The engine's own conflict check: a blind append conflicts with a winner that has a `metaData`
+/// or `protocol` action.
 fn winners_conflict_with_blind_append(winners: &WinningCommits) -> TestResult<bool> {
     for winner in winners {
         for action_type in ["metaData", "protocol"] {
