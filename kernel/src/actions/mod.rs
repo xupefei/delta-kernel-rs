@@ -931,7 +931,7 @@ impl CommitInfo {
             kernel_version: Some(format!("v{KERNEL_VERSION}")),
             is_blind_append: is_blind_append.then_some(true),
             engine_info,
-            txn_id: Some(uuid::Uuid::new_v4().to_string()),
+            txn_id: None,
             tags: None,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             data_change: None,

@@ -253,6 +253,7 @@ const OWN_TXN: &str = r#"{"commitInfo":{"txnId":"OWN"}}"#;
 
 #[rstest]
 #[case::own_txn_id_in_the_second_winner(vec![vec![OTHER_TXN], vec![OWN_TXN]], Ok(Some(2)))]
+#[case::own_txn_id_in_two_rows(vec![vec![OWN_TXN, OWN_TXN]], Ok(Some(1)))]
 #[case::other_txn_ids(
     vec![vec![OTHER_TXN], vec![r#"{"commitInfo":{"txnId":"third"}}"#]],
     Ok(None)
@@ -307,6 +308,23 @@ fn find_landed_attempt_finds_an_attempt_whose_commit_call_failed() -> Result<()>
 
     // The first attempt wrote version 1 with the txnId that the retry also uses.
     assert_eq!(conflicted.find_landed_attempt(engine, &winners)?, Some(1));
+    Ok(())
+}
+
+#[test]
+fn find_landed_attempt_fails_on_an_unreadable_winner() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(
+        engine,
+        &latest_snapshot(engine, &url)?,
+        Box::new(FileSystemCommitter::new()),
+    )?;
+    write_raw_winners(&url, &[vec!["{not json"]], "");
+    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+    let winners = conflicted.get_winning_commits(engine)?;
+
+    assert!(conflicted.find_landed_attempt(engine, &winners).is_err());
     Ok(())
 }
 

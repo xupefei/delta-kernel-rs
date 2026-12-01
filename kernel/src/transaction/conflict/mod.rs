@@ -44,9 +44,17 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// can land although its commit call failed. If this returns a version, the transaction is
     /// committed at that version, and the engine must not commit it again.
     ///
-    /// `winners` must come from [`Self::get_winning_commits`]. Kernel reads only `commitInfo.txnId`
-    /// of each winner, and returns a read error unchanged. A winner that holds this `txnId` and
-    /// another `txnId` is an error, because it may not be an attempt of this transaction.
+    /// This finds only attempts whose commit returned
+    /// [`CommitResult::Retryable`](super::CommitResult::Retryable) or
+    /// [`CommitResult::Conflicted`](super::CommitResult::Conflicted). A commit call that
+    /// returns `Err` gives no transaction, so this method can't find its attempt. The `txnId`
+    /// exists only in memory. A new transaction, for example after a restart, gets a new `txnId`,
+    /// and this method can't find attempts that used the old one.
+    ///
+    /// `winners` must come from [`Self::get_winning_commits`]. Kernel selects only
+    /// `commitInfo.txnId` from each winner's JSON, and returns a read error unchanged. A winner
+    /// that holds this `txnId` and another `txnId` is an error, because it may not be an attempt
+    /// of this transaction.
     pub fn find_landed_attempt(
         &self,
         engine: &dyn Engine,
@@ -64,7 +72,7 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
             }
             if txn_ids.0.contains(&state.txn_id) {
                 require!(
-                    txn_ids.0.len() == 1,
+                    txn_ids.0.iter().all(|id| *id == state.txn_id),
                     KernelError::generic(format!(
                         "The winning commit at version {} holds this txnId and another txnId",
                         winner.version
