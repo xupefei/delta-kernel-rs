@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use rstest::rstest;
 use tempfile::TempDir;
+use test_utils::read_actions_from_commit;
 use url::Url;
 
 use crate::committer::{
@@ -164,17 +165,24 @@ fn write_raw_winners(url: &Url, winners: &[Vec<&str>], txn_id: &str) {
 
 /// Writes a raw commit at version 1 that sets `delta.appendOnly=true` and keeps the schema.
 fn write_append_only_winner(url: &Url) {
-    let log_dir = url.to_file_path().unwrap().join("_delta_log");
-    let first_commit = std::fs::read_to_string(log_dir.join(format!("{:020}.json", 0))).unwrap();
-    let metadata = first_commit
-        .lines()
-        .find(|line| line.starts_with(r#"{"metaData""#))
+    let mut metadata = read_actions_from_commit(url, 0, "metaData")
         .unwrap()
-        .replace(
-            r#""configuration":{}"#,
-            r#""configuration":{"delta.appendOnly":"true"}"#,
-        );
-    write_raw_winners(url, &[vec![metadata.as_str()]], "");
+        .remove(0);
+    metadata["configuration"]["delta.appendOnly"] = "true".into();
+    let action = serde_json::json!({ "metaData": metadata }).to_string();
+    write_raw_winners(url, &[vec![action.as_str()]], "");
+}
+
+/// Writes a raw commit at version 1 with only a `protocol` action. The table features stay the
+/// same, in the table-features form of the protocol.
+fn write_protocol_only_winner(url: &Url) {
+    let protocol = serde_json::json!({ "protocol": {
+        "minReaderVersion": 1,
+        "minWriterVersion": 7,
+        "writerFeatures": ["appendOnly", "invariants"]
+    }})
+    .to_string();
+    write_raw_winners(url, &[vec![protocol.as_str()]], "");
 }
 
 /// Stages a remove of every file of the transaction's read snapshot.
@@ -375,17 +383,18 @@ fn get_rebaseable_carries_the_settings_and_drops_the_staged_changes(
     let mut txn = builder.build(engine, Box::new(FileSystemCommitter::new()))?;
     remove_all_files(engine, &mut txn)?;
     let old = &txn.state;
+    let old_timestamp = old.commit_timestamp;
     let expected = (
         old.operation.clone(),
         old.operation_parameters.clone(),
         old.engine_info.clone(),
         old.txn_id.clone(),
-        old.commit_timestamp,
         old.operation_id,
         old.correlation_id.clone(),
     );
     let committer = committer_address(&txn);
     commit_winner(engine, &url)?;
+    std::thread::sleep(std::time::Duration::from_millis(2));
     let conflicted = txn.into_conflicted(1);
     let winners = conflicted.get_winning_commits(engine)?;
 
@@ -397,11 +406,11 @@ fn get_rebaseable_carries_the_settings_and_drops_the_staged_changes(
         new.operation_parameters.clone(),
         new.engine_info.clone(),
         new.txn_id.clone(),
-        new.commit_timestamp,
         new.operation_id,
         new.correlation_id.clone(),
     );
     assert_eq!(carried, expected);
+    assert!(new.commit_timestamp > old_timestamp);
     assert_eq!(committer_address(&rebased), committer);
     assert_eq!(new.data_change, data_change);
     assert_eq!(new.is_blind_append, blind_append);
@@ -413,9 +422,35 @@ fn get_rebaseable_carries_the_settings_and_drops_the_staged_changes(
     Ok(())
 }
 
+#[test]
+fn get_rebaseable_drops_the_domain_metadata_changes() -> Result<()> {
+    let (url, _tempdir) = copy_test_table("crc-full")?;
+    let engine = SyncEngine::new();
+    let txn = latest_snapshot(&engine, &url)?
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_domain_metadata("app.added", "configuration")
+        .with_domain_metadata_removed("app.removed")
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    assert_eq!(txn.state.user_domain_metadata_additions.len(), 1);
+    assert_eq!(txn.state.user_domain_removals, ["app.removed"]);
+    commit_winner(&engine, &url)?;
+    let conflicted = txn.into_conflicted(1);
+    let winners = conflicted.get_winning_commits(&engine)?;
+
+    let rebased = conflicted.get_rebaseable(&engine, &winners)?;
+
+    assert!(rebased.state.user_domain_metadata_additions.is_empty());
+    assert!(rebased.state.user_domain_removals.is_empty());
+    Ok(())
+}
+
 #[rstest]
-fn get_rebaseable_keeps_the_rule_acknowledgements_only_if_the_metadata_is_unchanged(
-    #[values(false, true)] winner_changes_metadata: bool,
+#[case::no_rule_change(None, true)]
+#[case::metadata_change(Some(write_append_only_winner as fn(&Url)), false)]
+#[case::protocol_change(Some(write_protocol_only_winner as fn(&Url)), false)]
+fn get_rebaseable_keeps_the_rule_acknowledgements_only_if_metadata_and_protocol_are_unchanged(
+    #[case] write_raw_winner: Option<fn(&Url)>,
+    #[case] kept: bool,
 ) -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
@@ -426,21 +461,21 @@ fn get_rebaseable_keeps_the_rule_acknowledgements_only_if_the_metadata_is_unchan
     )?;
     txn.ack_column_defaults();
     txn.ack_generated_columns();
+    txn.ack_row_tracking_preservation();
     #[cfg(feature = "check-constraints-in-dev")]
     txn.ack_check_constraints();
-    if winner_changes_metadata {
-        write_append_only_winner(&url);
-    } else {
-        commit_winner(engine, &url)?;
+    match write_raw_winner {
+        Some(write_raw_winner) => write_raw_winner(&url),
+        None => _ = commit_winner(engine, &url)?,
     }
     let conflicted = txn.commit(engine)?.unwrap_conflicted();
     let winners = conflicted.get_winning_commits(engine)?;
 
     let rebased = conflicted.get_rebaseable(engine, &winners)?;
 
-    let kept = !winner_changes_metadata;
     assert_eq!(rebased.state.column_defaults_acknowledged, kept);
     assert_eq!(rebased.state.generated_columns_acknowledged, kept);
+    assert_eq!(rebased.state.row_tracking_preservation_acknowledged, kept);
     #[cfg(feature = "check-constraints-in-dev")]
     assert_eq!(rebased.state.check_constraints_acknowledged, kept);
     Ok(())
@@ -468,6 +503,27 @@ fn get_rebaseable_refuses_a_schema_change() -> Result<()> {
         "unexpected result: {result:?}"
     );
     assert_result_error_with_message(result, "cannot apply a schema");
+    Ok(())
+}
+
+#[test]
+fn get_rebaseable_fails_when_an_attempt_landed() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(
+        engine,
+        &latest_snapshot(engine, &url)?,
+        Box::new(LandThenFailCommitter),
+    )?;
+    let CommitResult::Retryable(retryable) = txn.commit(engine)? else {
+        panic!("expected a retryable result");
+    };
+    let conflicted = retryable.transaction.commit(engine)?.unwrap_conflicted();
+    let winners = conflicted.get_winning_commits(engine)?;
+
+    let result = conflicted.get_rebaseable(engine, &winners);
+
+    assert_result_error_with_message(result, "landed at version 1");
     Ok(())
 }
 

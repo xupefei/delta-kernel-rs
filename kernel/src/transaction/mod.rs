@@ -1096,8 +1096,9 @@ impl CommittedTransaction {
     }
 }
 
-/// This is the result of a conflicted [Transaction]. One can retrieve the [conflict version] and
-/// the [winning commits] from this struct.
+/// This is the result of a conflicted [Transaction]. One can read the [conflict version] from
+/// this struct, and list the [winning commits] with
+/// [`get_winning_commits`](Self::get_winning_commits).
 ///
 /// Kernel runs no conflict check, so the engine decides whether the transaction can retry. To
 /// retry an imperative update-table transaction, the engine:
@@ -1105,6 +1106,9 @@ impl CommittedTransaction {
 /// 2. Stops if [an earlier attempt landed], because the transaction is then committed.
 /// 3. Runs its own conflict checks against the winners' actions.
 /// 4. Gets [a rebased transaction], stages its changes again, and commits it.
+///
+/// Kernel can't check an attempt whose commit call returned `Err`, because that call gives no
+/// transaction.
 ///
 /// [conflict version]: Self::conflict_version
 /// [winning commits]: Self::get_winning_commits

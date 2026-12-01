@@ -171,7 +171,8 @@ this to every commit, including commits that only remove files or record a trans
 A table that supports the `checkConstraints` feature but declares no constraints needs no
 acknowledgement.
 
-The acknowledgement belongs to one transaction. Acknowledge again on each new transaction.
+The acknowledgement belongs to one transaction. Acknowledge again on each new transaction, except a
+transaction from `ConflictedTransaction::get_rebaseable`.
 
 ### What happens when I retry after a conflict?
 

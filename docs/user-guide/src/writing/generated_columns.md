@@ -201,7 +201,8 @@ every commit, including commits that only remove files or record a transaction i
 acknowledgement covers everything the transaction commits. A table that supports
 the `generatedColumns` feature but has no generated columns needs no acknowledgement.
 
-The acknowledgement belongs to one transaction. Acknowledge again on each new transaction.
+The acknowledgement belongs to one transaction. Acknowledge again on each new transaction, except a
+transaction from `ConflictedTransaction::get_rebaseable`.
 
 ### What happens when I retry after a conflict?
 

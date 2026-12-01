@@ -237,10 +237,10 @@ match txn.commit(&engine)? {
 
 > [!NOTE]
 > `commit()` returns a `CommitResult` with three variants: `Committed` on success, `Conflicted` if
-> another writer committed first, and `Retryable` for transient IO errors. Automatic conflict
-> resolution is not yet supported: `ConflictedTransaction` lists the winning commits and gives a
-> rebased transaction, but the connector runs its own conflict checks. A blind append to a table
-> with no concurrent writers always succeeds.
+> another writer committed first, and `Retryable` for transient IO errors. Kernel does not resolve
+> conflicts automatically. `ConflictedTransaction` lists the winning commits and gives you a rebased
+> transaction. Your connector runs its own conflict checks. A blind append to a table with no
+> concurrent writers always succeeds.
 
 ## Blind appends
 

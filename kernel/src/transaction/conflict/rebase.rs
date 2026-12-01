@@ -6,43 +6,49 @@ use crate::transaction::builder::update_table::{update_table_span, write_table_c
 use crate::transaction::{
     ConflictedTransaction, Imperative, Transaction, TransactionState, UpdateTable,
 };
-use crate::utils::PhantomType;
+use crate::utils::{PhantomType, current_time_ms};
 use crate::{Engine, KernelError, Result};
 
 impl ConflictedTransaction<UpdateTable, Imperative> {
     /// Returns a new transaction on the table after the last winner, with nothing staged.
     ///
-    /// Call this when the engine's own conflict checks allow a retry, and
-    /// [`Self::find_landed_attempt`] finds no landed attempt. `winners` must come from
-    /// [`Self::get_winning_commits`]. The new transaction reads the snapshot at
-    /// [`WinningCommits::end_version`], so its commit tries the next version.
+    /// Call this when the engine's own conflict checks allow a retry. Call
+    /// [`Self::find_landed_attempt`] first, and stop if it returns a version. This call drops
+    /// the transaction on any error, including the error for a landed attempt.
+    /// `winners` must come from [`Self::get_winning_commits`]. The new transaction reads the
+    /// snapshot at [`WinningCommits::end_version`], so its commit tries the next version.
     ///
     /// The new transaction keeps the operation and its parameters, the engine info,
-    /// `data_change`, the blind-append flag, the `txnId`, the commit timestamp, the committer,
-    /// the dedup-validation setting, and the correlation and operation IDs. It keeps the
-    /// row-tracking preservation acknowledgement. It keeps the column-default, CHECK-constraint
-    /// and generated-column acknowledgements only if the winners changed neither the metadata
-    /// nor the protocol, because these rules come from the metadata.
+    /// `data_change`, the blind-append flag, the `txnId`, the committer, the dedup-validation
+    /// setting, and the correlation and operation IDs. It takes a new commit timestamp. It keeps
+    /// the column-default, CHECK-constraint, generated-column and row-tracking preservation
+    /// acknowledgements only if the winners changed neither the metadata nor the protocol.
     ///
-    /// Everything that the engine staged on this transaction is dropped. The engine stages again,
-    /// on the new transaction, its file actions, `txn` application IDs, domain metadata changes,
-    /// operation metrics and commit info. The new transaction's [`commit`](Transaction::commit)
-    /// runs all its pre-commit checks again, against the new snapshot.
+    /// Nothing that the engine staged on this transaction carries over. The engine stages again,
+    /// on the new transaction, its file actions, `txn` application IDs, domain metadata additions
+    /// and removals, the row-tracking high-water mark, operation metrics and commit info. The new
+    /// transaction's [`commit`](Transaction::commit) runs all its pre-commit checks again, against
+    /// the new snapshot.
     ///
     /// # Errors
     ///
-    /// [`KernelError::Unsupported`] if this transaction changes the schema, the table properties
-    /// or the protocol. Kernel can't apply such a change to another snapshot.
+    /// [`KernelError::Unsupported`] if this transaction changes the schema or the protocol.
+    /// Kernel can't apply such a change to another snapshot.
+    /// [`KernelError::InvalidTransactionState`] if an earlier attempt of this transaction landed.
+    /// The call also returns the errors of the snapshot build and of the table checks.
     pub fn get_rebaseable(
         self,
         engine: &dyn Engine,
         winners: &WinningCommits,
     ) -> Result<Transaction<UpdateTable, Imperative>> {
+        if let Some(version) = self.find_landed_attempt(engine, winners)? {
+            return Err(KernelError::invalid_transaction_state(format!(
+                "An earlier attempt of this transaction landed at version {version}. Do not commit \
+                 it again."
+            ))
+            .into());
+        }
         let state = self.transaction.state;
-        winners.validate_for_conflict(
-            state.effective_table_config.table_root(),
-            self.conflict_version,
-        )?;
         Ok(Transaction {
             state: rebase_state(engine, state, winners)?,
             staged_data_changes: Imperative::default(),
@@ -52,7 +58,7 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
 }
 
 /// Builds the state of a transaction on the table after `winners`, with the settings of `old`.
-/// Nothing that `old` staged carries over, so the state doesn't depend on the staging mode.
+/// Nothing that `old` staged carries over. The engine stages those changes again.
 fn rebase_state(
     engine: &dyn Engine,
     old: TransactionState,
@@ -90,8 +96,8 @@ fn rebase_state(
         engine_commit_info: None,
         skip_dedup_validation: old.skip_dedup_validation,
         set_transactions: Vec::new(),
-        // The in-commit timestamp is computed at commit from this and the new snapshot.
-        commit_timestamp: old.commit_timestamp,
+        // The rebased commit is a new attempt, so it takes its own commit timestamp.
+        commit_timestamp: current_time_ms()?,
         txn_id: old.txn_id,
         user_domain_metadata_additions: Vec::new(),
         system_domain_metadata_additions: Vec::new(),
@@ -102,7 +108,8 @@ fn rebase_state(
         #[cfg(feature = "check-constraints-in-dev")]
         check_constraints_acknowledged: same_rules && old.check_constraints_acknowledged,
         generated_columns_acknowledged: same_rules && old.generated_columns_acknowledged,
-        row_tracking_preservation_acknowledged: old.row_tracking_preservation_acknowledged,
+        row_tracking_preservation_acknowledged: same_rules
+            && old.row_tracking_preservation_acknowledged,
         is_blind_append: old.is_blind_append,
         #[cfg(feature = "adaptive-metadata-in-dev")]
         manifest_write: None,
@@ -120,7 +127,7 @@ fn build_latest_snapshot(
         .iter()
         .map(|winner| winner.log_path.clone())
         .collect();
-    // The bound keeps the build from reading a commit after the winners.
+    // The catalog bound is the last winner. The build rejects a target past it.
     Snapshot::builder_from(read_snapshot.clone())
         .at_version(winners.end_version())
         .with_max_catalog_version(winners.end_version())
