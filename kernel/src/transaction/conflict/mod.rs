@@ -23,8 +23,10 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// version that the committer observes.
     ///
     /// The transaction's committer lists the commits on each call. Kernel reads no commit actions.
-    /// An IO error is returned unchanged, so the engine can call again. A committer without winner
-    /// discovery returns [`KernelError::Unsupported`].
+    /// This method borrows the transaction, so the engine can call it again after an error. The
+    /// engine can retry after [`KernelError::IOError`]. Other errors, such as
+    /// `KernelError::ObjectStore`, are returned unchanged. A committer without winner discovery
+    /// returns [`KernelError::Unsupported`].
     pub fn get_winning_commits(&self, engine: &dyn Engine) -> KernelResult<WinningCommits> {
         let state = &self.transaction.state;
         let table_root = state.effective_table_config.table_root();

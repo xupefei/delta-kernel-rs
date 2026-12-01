@@ -1035,7 +1035,7 @@ impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
     }
 
     /// Unwraps the [`ConflictedTransaction`], panicking if the commit did not conflict.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     #[allow(clippy::panic)]
     pub fn unwrap_conflicted(self) -> ConflictedTransaction<STATE, MODE> {
         match self {
