@@ -999,7 +999,9 @@ pub struct PostCommitStats {
 /// - [`CommitResult::Committed`]: the transaction was successfully committed. [PostCommitStats] and
 ///   in the future a post-commit snapshot can be obtained from the committed transaction.
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
-///   transaction must be rebased before retrying. See [`ConflictedTransaction`].
+///   transaction must be rebased before retrying, unless
+///   [`ConflictedTransaction::find_landed_attempt`] returns a version. See
+///   [`ConflictedTransaction`].
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
 ///   transaction can be retried without rebasing. If the failed attempt wrote its commit, a retry
 ///   that reaches the write returns [`CommitResult::Conflicted`]. A commit that returns `Err` may
