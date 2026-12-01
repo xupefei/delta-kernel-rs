@@ -897,7 +897,8 @@ pub(crate) struct CommitInfo {
     pub(crate) is_blind_append: Option<bool>,
     /// A place for the engine to store additional metadata associated with this commit
     pub(crate) engine_info: Option<String>,
-    /// A unique transaction identifier for this commit.
+    /// The `txnId` of the transaction that made this commit. Every commit attempt of the
+    /// transaction uses this value.
     pub(crate) txn_id: Option<String>,
     /// Map of tags associated with this commit.
     pub(crate) tags: Option<HashMap<String, Option<String>>>,

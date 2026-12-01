@@ -42,14 +42,16 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     ///
     /// Every commit attempt of a transaction writes the same `commitInfo.txnId`, and an attempt
     /// can land although its commit call failed. If this returns a version, the transaction is
-    /// committed at that version, and the engine must not commit it again.
+    /// committed at that version, and the engine must not commit it again. The version holds the
+    /// staged changes of the first attempt, so don't change them before a retry.
     ///
     /// This finds only attempts whose commit returned
     /// [`CommitResult::Retryable`](super::CommitResult::Retryable) or
     /// [`CommitResult::Conflicted`](super::CommitResult::Conflicted). A commit call that
     /// returns `Err` gives no transaction, so this method can't find its attempt. The `txnId`
-    /// exists only in memory. A new transaction, for example after a restart, gets a new `txnId`,
-    /// and this method can't find attempts that used the old one.
+    /// exists only in memory. A transaction built again from the table, for example after a
+    /// restart, gets a new `txnId`. A rebased transaction keeps the `txnId`, so this method still
+    /// finds its attempts.
     ///
     /// `winners` must come from [`Self::get_winning_commits`]. Kernel selects only
     /// `commitInfo.txnId` from each winner's JSON, and returns a read error unchanged. A winner

@@ -1001,9 +1001,9 @@ pub struct PostCommitStats {
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
 ///   transaction must be rebased before retrying. See [`ConflictedTransaction`].
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
-///   transaction can be retried without rebasing. If the failed attempt wrote its commit, the retry
-///   returns [`CommitResult::Conflicted`]. A commit that returns `Err` may have landed, and Kernel
-///   then gives no transaction to check.
+///   transaction can be retried without rebasing. If the failed attempt wrote its commit, a retry
+///   that reaches the write returns [`CommitResult::Conflicted`]. A commit that returns `Err` may
+///   have landed, and Kernel then gives no transaction to check.
 #[derive(Debug)]
 #[must_use]
 pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
@@ -1131,8 +1131,9 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
 /// can be recovered with `RetryableTransaction::transaction` and retried without rebasing. The
 /// associated error can be inspected via `RetryableTransaction::error`.
 ///
-/// If the failed attempt wrote its commit, the retry returns a conflict at that version. Call
-/// [`ConflictedTransaction::find_landed_attempt`] on that conflict before you rebase.
+/// If the failed attempt wrote its commit, a retry that reaches the write returns a conflict at
+/// that version. Call [`ConflictedTransaction::find_landed_attempt`] on that conflict before you
+/// rebase.
 #[derive(Debug)]
 pub struct RetryableTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// The transaction that failed to commit due to a retryable error.
