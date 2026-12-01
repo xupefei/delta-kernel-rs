@@ -241,8 +241,10 @@ match txn.commit(&engine)? {
 > conflicts automatically. `ConflictedTransaction` lists the winning commits and gives you a rebased
 > transaction. Your connector runs its own conflict checks. A `Retryable` result may already have
 > written the commit. On the `Conflicted` result of that retry, call `get_winning_commits`, then
-> `find_landed_attempt`, before you rebase. A blind append succeeds when no other writer commits
-> first and the first attempt doesn't return `Retryable`.
+> `find_landed_attempt`, before you rebase. If an earlier attempt landed and you skip this step,
+> `get_rebaseable` fails, but the table already holds your rows. Don't run the append again. A blind
+> append succeeds when no other writer commits first and the first attempt doesn't return
+> `Retryable`.
 
 ## Blind appends
 

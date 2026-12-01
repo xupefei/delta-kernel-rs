@@ -209,7 +209,8 @@ A retry starts a new transaction from a newer Snapshot, and the table's generate
 changed in between. Discover the generated columns again on the new transaction. Revalidate any
 files you carry over from the earlier attempt before you acknowledge and commit them. A transaction
 from `ConflictedTransaction::get_rebaseable` keeps the acknowledgement only if the metadata and
-protocol at the last winner equal those of the read snapshot.
+protocol after the commits that other writers made first equal those of the Snapshot that the
+transaction read.
 
 ### How do partition columns and column mapping affect generated columns?
 
