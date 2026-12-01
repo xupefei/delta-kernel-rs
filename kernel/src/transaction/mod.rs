@@ -999,8 +999,7 @@ pub struct PostCommitStats {
 /// - [`CommitResult::Committed`]: the transaction was successfully committed. [PostCommitStats] and
 ///   in the future a post-commit snapshot can be obtained from the committed transaction.
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
-///   transcation must be rebased before retrying. (currently no rebase APIs exist, caller must
-///   create new txn)
+///   transaction must be rebased before retrying. See [`ConflictedTransaction`].
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
 ///   transaction can be retried without rebasing.
 #[derive(Debug)]
@@ -1012,8 +1011,6 @@ pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// [ConflictedTransaction::conflict_version]). The transaction
     /// is returned so the caller can resolve the conflict (along with the version which
     /// conflicted).
-    // TODO(zach): in order to make the returning of a transaction useful, we need to add APIs to
-    // update the transaction to a new version etc.
     Conflicted(ConflictedTransaction<STATE, MODE>),
     /// An IO (retryable) error occurred during the commit.
     Retryable(RetryableTransaction<STATE, MODE>),
@@ -1098,11 +1095,19 @@ impl CommittedTransaction {
 }
 
 /// This is the result of a conflicted [Transaction]. One can retrieve the [conflict version] and
-/// the [winning commits] from this struct. In the future a rebase API will be provided (issue
-/// #1389).
+/// the [winning commits] from this struct.
+///
+/// Kernel runs no conflict check, so the engine decides whether the transaction can retry. To
+/// retry an imperative update-table transaction, the engine:
+/// 1. Lists the winning commits.
+/// 2. Stops if [an earlier attempt landed], because the transaction is then committed.
+/// 3. Runs its own conflict checks against the winners' actions.
+/// 4. Gets [a rebased transaction], stages its changes again, and commits it.
 ///
 /// [conflict version]: Self::conflict_version
 /// [winning commits]: Self::get_winning_commits
+/// [an earlier attempt landed]: Self::find_landed_attempt
+/// [a rebased transaction]: ConflictedTransaction::get_rebaseable
 #[derive(Debug)]
 pub struct ConflictedTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     transaction: Transaction<STATE, MODE>,

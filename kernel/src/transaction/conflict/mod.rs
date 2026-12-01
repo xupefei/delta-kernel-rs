@@ -14,6 +14,7 @@ use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, lazy_s
 use crate::utils::require;
 use crate::{Engine, KernelError, KernelResult, Version};
 
+mod rebase;
 #[cfg(test)]
 mod tests;
 

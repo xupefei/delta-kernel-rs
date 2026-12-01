@@ -177,7 +177,9 @@ The acknowledgement belongs to one transaction. Acknowledge again on each new tr
 
 A retry starts a new transaction from a newer Snapshot, and the table's constraints might have
 changed in between. Discover the constraints again on the new transaction. Revalidate any files you
-carry over from the earlier attempt before you acknowledge and commit them.
+carry over from the earlier attempt before you acknowledge and commit them. A transaction from
+`ConflictedTransaction::get_rebaseable` keeps the acknowledgement only if the winning commits
+changed neither the metadata nor the protocol.
 
 ### How do partition columns and column mapping affect constraints?
 
