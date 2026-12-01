@@ -59,6 +59,7 @@ impl TransactionState {
             skip_dedup_validation: common_state.skip_dedup_validation,
             set_transactions,
             commit_timestamp,
+            txn_id: uuid::Uuid::new_v4().to_string(),
             user_domain_metadata_additions: common_state.domain_metadata_additions,
             system_domain_metadata_additions: vec![],
             provided_row_tracking_high_water_mark: None,
@@ -377,6 +378,7 @@ impl TransactionState {
             Some(self.engine_info.clone()),
             self.is_blind_append,
         );
+        kernel_commit_info.txn_id = Some(self.txn_id.clone());
         if let Some(operation_parameters) = self.operation_parameters.clone() {
             kernel_commit_info.set_operation_parameters(operation_parameters);
         }

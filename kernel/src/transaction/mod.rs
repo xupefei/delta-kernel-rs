@@ -320,6 +320,9 @@ struct TransactionState {
     // commit-wide timestamp (in milliseconds since epoch) - used in ICT, `txn` action, etc. to
     // keep all timestamps within the same commit consistent.
     commit_timestamp: i64,
+    // The `commitInfo.txnId` of every commit attempt of this transaction. One value for all
+    // attempts lets a retry find an earlier attempt that landed.
+    txn_id: String,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
     // System-generated domain metadata produced by create-table transforms, e.g. clustering.
@@ -1225,6 +1228,7 @@ mod tests {
                     skip_dedup_validation,
                     set_transactions,
                     commit_timestamp,
+                    txn_id,
                     user_domain_metadata_additions,
                     system_domain_metadata_additions,
                     provided_row_tracking_high_water_mark,
@@ -1268,6 +1272,7 @@ mod tests {
         assert!(!skip_dedup_validation);
         assert!(set_transactions.is_empty());
         assert_eq!(commit_timestamp, expected_commit_timestamp);
+        assert!(uuid::Uuid::parse_str(&txn_id).is_ok());
         assert!(user_domain_metadata_additions.is_empty());
         assert!(system_domain_metadata_additions.is_empty());
         assert!(provided_row_tracking_high_water_mark.is_none());
