@@ -51,6 +51,7 @@ pub use builder::{TransactionBuilder, TransactionType};
 use commit_info::collect_operation_metadata;
 mod bound_write_context;
 mod commit_info;
+mod conflict;
 #[cfg(feature = "declarative-plans")]
 mod declarative;
 mod domain_metadata;
@@ -1033,6 +1034,16 @@ impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
         }
     }
 
+    /// Unwraps the [`ConflictedTransaction`], panicking if the commit did not conflict.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[allow(clippy::panic)]
+    pub fn unwrap_conflicted(self) -> ConflictedTransaction<STATE, MODE> {
+        match self {
+            CommitResult::Conflicted(c) => c,
+            other => panic!("Expected Conflicted, got: {other:?}"),
+        }
+    }
+
     /// Unwraps the post-commit snapshot of the [`CommittedTransaction`], panicking if the
     /// commit was not successful or the post-commit snapshot is missing.
     /// TODO(#2494): Refactor existing tests to use this.
@@ -1083,14 +1094,14 @@ impl CommittedTransaction {
     }
 }
 
-/// This is the result of a conflicted [Transaction]. One can retrieve the [conflict version] from
-/// this struct. In the future a rebase API will be provided (issue #1389).
+/// This is the result of a conflicted [Transaction]. One can retrieve the [conflict version] and
+/// the [winning commits] from this struct. In the future a rebase API will be provided (issue
+/// #1389).
 ///
 /// [conflict version]: Self::conflict_version
+/// [winning commits]: Self::get_winning_commits
 #[derive(Debug)]
 pub struct ConflictedTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
-    // TODO: remove after rebase APIs
-    #[allow(dead_code)]
     transaction: Transaction<STATE, MODE>,
     conflict_version: Version,
 }
