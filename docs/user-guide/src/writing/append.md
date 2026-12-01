@@ -237,10 +237,12 @@ match txn.commit(&engine)? {
 
 > [!NOTE]
 > `commit()` returns a `CommitResult` with three variants: `Committed` on success, `Conflicted` if
-> another writer committed first, and `Retryable` for transient IO errors. Kernel does not resolve
+> another writer committed first, and `Retryable` for transient IO errors. Kernel doesn't resolve
 > conflicts automatically. `ConflictedTransaction` lists the winning commits and gives you a rebased
-> transaction. Your connector runs its own conflict checks. A blind append to a table with no
-> concurrent writers always succeeds.
+> transaction. Your connector runs its own conflict checks. A `Retryable` result may already have
+> written the commit. On the `Conflicted` result of that retry, call `get_winning_commits`, then
+> `find_landed_attempt`, before you rebase. A blind append succeeds when no other writer commits
+> first and the first attempt doesn't return `Retryable`.
 
 ## Blind appends
 

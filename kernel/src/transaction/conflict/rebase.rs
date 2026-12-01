@@ -22,7 +22,8 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
     /// `data_change`, the blind-append flag, the `txnId`, the committer, the dedup-validation
     /// setting, and the correlation and operation IDs. It takes a new commit timestamp. It keeps
     /// the column-default, CHECK-constraint, generated-column and row-tracking preservation
-    /// acknowledgements only if the winners changed neither the metadata nor the protocol.
+    /// acknowledgements only if the metadata and protocol at the last winner equal those of the
+    /// read snapshot.
     ///
     /// Nothing that the engine staged on this transaction carries over. The engine stages again,
     /// on the new transaction, its file actions, `txn` application IDs, domain metadata additions
@@ -35,7 +36,6 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
     /// [`KernelError::Unsupported`] if this transaction changes the schema or the protocol.
     /// Kernel can't apply such a change to another snapshot.
     /// [`KernelError::InvalidTransactionState`] if an earlier attempt of this transaction landed.
-    /// The call also returns the errors of the snapshot build and of the table checks.
     pub fn get_rebaseable(
         self,
         engine: &dyn Engine,

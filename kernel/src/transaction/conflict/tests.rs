@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rstest::rstest;
 use tempfile::TempDir;
@@ -123,6 +124,42 @@ impl Committer for LandThenFailCommitter {
     }
 }
 
+/// Delegates to a [`FileSystemCommitter`] and counts the commits that it makes.
+struct CountingCommitter(Arc<AtomicUsize>);
+
+impl Committer for CountingCommitter {
+    fn commit(
+        &self,
+        engine: &dyn Engine,
+        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        FileSystemCommitter::new().commit(engine, actions, commit_metadata)
+    }
+
+    fn get_winning_commits(
+        &self,
+        engine: &dyn Engine,
+        table_root: &Url,
+        conflict_version: Version,
+    ) -> KernelResult<WinningCommits> {
+        FileSystemCommitter::new().get_winning_commits(engine, table_root, conflict_version)
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(
+        &self,
+        _engine: &dyn Engine,
+        _publish_metadata: PublishMetadata,
+    ) -> KernelResult<()> {
+        Ok(())
+    }
+}
+
 /// Copies a small path-based table without deletion vectors. The table is at version 0.
 fn setup_table() -> Result<(Arc<dyn Engine>, Url, TempDir)> {
     let (url, tempdir) = copy_test_table("table-without-dv-small")?;
@@ -193,10 +230,6 @@ fn remove_all_files(engine: &dyn Engine, txn: &mut Transaction) -> Result<()> {
         txn.remove_files(metadata?.scan_files);
     }
     Ok(())
-}
-
-fn committer_address(txn: &Transaction) -> *const () {
-    (&*txn.state.committer as *const dyn Committer).cast()
 }
 
 // === get_winning_commits ===
@@ -326,10 +359,11 @@ fn find_landed_attempt_finds_an_attempt_whose_commit_call_failed() -> Result<()>
 fn get_rebaseable_commits_at_the_version_after_the_last_winner() -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
+    let commits = Arc::new(AtomicUsize::new(0));
     let txn = write_txn(
         engine,
         &latest_snapshot(engine, &url)?,
-        Box::new(FileSystemCommitter::new()),
+        Box::new(CountingCommitter(commits.clone())),
     )?;
     commit_winner(engine, &url)?;
     commit_winner(engine, &url)?;
@@ -341,6 +375,7 @@ fn get_rebaseable_commits_at_the_version_after_the_last_winner() -> Result<()> {
     assert_eq!(rebased.state.read_snapshot()?.version(), 2);
     let committed = rebased.commit(engine)?.unwrap_committed();
     assert_eq!(committed.commit_version(), 3);
+    assert_eq!(commits.load(Ordering::SeqCst), 2);
     Ok(())
 }
 
@@ -376,7 +411,6 @@ fn get_rebaseable_carries_the_settings_and_drops_the_staged_changes(
         old.operation_id,
         old.correlation_id.clone(),
     );
-    let committer = committer_address(&txn);
     commit_winner(engine, &url)?;
     std::thread::sleep(std::time::Duration::from_millis(2));
     let conflicted = txn.into_conflicted(1);
@@ -395,7 +429,6 @@ fn get_rebaseable_carries_the_settings_and_drops_the_staged_changes(
     );
     assert_eq!(carried, expected);
     assert!(new.commit_timestamp > old_timestamp);
-    assert_eq!(committer_address(&rebased), committer);
     assert_eq!(new.data_change, data_change);
     assert_eq!(new.is_blind_append, blind_append);
     assert!(new.skip_dedup_validation);
@@ -491,6 +524,37 @@ fn get_rebaseable_refuses_a_schema_change() -> Result<()> {
 }
 
 #[test]
+fn get_rebaseable_refuses_a_winner_with_an_unsupported_writer_feature() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(
+        engine,
+        &latest_snapshot(engine, &url)?,
+        Box::new(FileSystemCommitter::new()),
+    )?;
+    let protocol = serde_json::json!({ "protocol": {
+        "minReaderVersion": 1,
+        "minWriterVersion": 7,
+        "writerFeatures": ["appendOnly", "invariants", "vendor.unknownWriterFeature"]
+    }})
+    .to_string();
+    write_raw_winners(&url, &[vec![protocol.as_str()]], "");
+    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+    let winners = conflicted.get_winning_commits(engine)?;
+
+    let result = conflicted.get_rebaseable(engine, &winners);
+
+    assert!(
+        matches!(
+            &result,
+            Err(crate::Error::Kernel(KernelError::Unsupported(_)))
+        ),
+        "unexpected result: {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn get_rebaseable_fails_when_an_attempt_landed() -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
@@ -507,6 +571,15 @@ fn get_rebaseable_fails_when_an_attempt_landed() -> Result<()> {
 
     let result = conflicted.get_rebaseable(engine, &winners);
 
+    assert!(
+        matches!(
+            &result,
+            Err(crate::Error::Kernel(KernelError::InvalidTransactionState(
+                _
+            )))
+        ),
+        "unexpected result: {result:?}"
+    );
     assert_result_error_with_message(result, "landed at version 1");
     Ok(())
 }
