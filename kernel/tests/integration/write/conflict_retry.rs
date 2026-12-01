@@ -17,9 +17,13 @@ use delta_kernel::{
     Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Snapshot,
     SnapshotRef, Version,
 };
+use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
-use test_utils::{create_table_and_load_snapshot, insert_data, read_scan, test_table_setup};
+use test_utils::{
+    create_table_and_load_snapshot, insert_data, read_actions_from_commit, read_scan,
+    test_table_setup,
+};
 use url::Url;
 
 use crate::common::write_utils::get_simple_int_schema;
@@ -110,10 +114,10 @@ async fn commit_append_with_retries(
 /// metadata or the protocol.
 fn winners_conflict_with_blind_append(winners: &WinningCommits) -> TestResult<bool> {
     for winner in winners {
-        let path = winner.log_path.file_meta().location.to_file_path().unwrap();
-        for line in std::fs::read_to_string(path)?.lines() {
-            let action: serde_json::Value = serde_json::from_str(line)?;
-            if action.get("metaData").is_some() || action.get("protocol").is_some() {
+        for action_type in ["metaData", "protocol"] {
+            let actions =
+                read_actions_from_commit(winners.table_root(), winner.version, action_type)?;
+            if !actions.is_empty() {
                 return Ok(true);
             }
         }
@@ -161,36 +165,36 @@ fn sorted_rows(engine: &Arc<TestEngine>, url: &Url) -> TestResult<Vec<i32>> {
     Ok(rows)
 }
 
+#[rstest]
+#[case::winning_append(
+    Box::new(FileSystemCommitter::new()),
+    Some(10),
+    Outcome::Committed(2),
+    vec![1, 2, 10]
+)]
+#[case::landed_attempt(Box::new(LandThenFailCommitter), None, Outcome::Landed(1), vec![1, 2])]
 #[tokio::test]
-async fn engine_loop_rebases_an_append_after_a_winning_append() -> TestResult {
+async fn engine_loop_commits_an_append_once(
+    #[case] committer: Box<dyn Committer>,
+    #[case] winner: Option<i32>,
+    #[case] expected_outcome: Outcome,
+    #[case] expected_rows: Vec<i32>,
+) -> TestResult {
     let (_tempdir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, get_simple_int_schema(), engine.as_ref(), &[])?;
     let url = snapshot.table_root().clone();
-    let txn = blind_append(&engine, &snapshot, Box::new(FileSystemCommitter::new()))?;
-    let winner = vec![Arc::new(Int32Array::from(vec![10])) as _];
-    insert_data(snapshot, &engine, winner)
-        .await?
-        .unwrap_committed();
+    let txn = blind_append(&engine, &snapshot, committer)?;
+    if let Some(value) = winner {
+        let rows = vec![Arc::new(Int32Array::from(vec![value])) as _];
+        insert_data(snapshot, &engine, rows)
+            .await?
+            .unwrap_committed();
+    }
 
     let outcome = commit_append_with_retries(&engine, txn, &[1, 2]).await?;
 
-    assert_eq!(outcome, Outcome::Committed(2));
-    assert_eq!(sorted_rows(&engine, &url)?, vec![1, 2, 10]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn engine_loop_stops_at_an_attempt_that_landed_before_its_error() -> TestResult {
-    let (_tempdir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, get_simple_int_schema(), engine.as_ref(), &[])?;
-    let url = snapshot.table_root().clone();
-    let txn = blind_append(&engine, &snapshot, Box::new(LandThenFailCommitter))?;
-
-    let outcome = commit_append_with_retries(&engine, txn, &[1, 2]).await?;
-
-    assert_eq!(outcome, Outcome::Landed(1));
-    assert_eq!(sorted_rows(&engine, &url)?, vec![1, 2]);
+    assert_eq!(outcome, expected_outcome);
+    assert_eq!(sorted_rows(&engine, &url)?, expected_rows);
     Ok(())
 }
