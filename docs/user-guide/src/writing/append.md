@@ -240,11 +240,10 @@ match txn.commit(&engine)? {
 > another writer committed first, and `Retryable` for transient IO errors. Kernel doesn't resolve
 > conflicts automatically. `ConflictedTransaction` lists the winning commits and gives you a rebased
 > transaction. Your connector runs its own conflict checks. A `Retryable` result may already have
-> written the commit. On the `Conflicted` result of that retry, call `get_winning_commits`, then
-> `find_landed_attempt`, before you rebase. If an earlier attempt landed and you skip this step,
-> `get_rebaseable` fails, but the table already holds your rows. Don't run the append again. A blind
-> append succeeds when no other writer commits first and the first attempt doesn't return
-> `Retryable`.
+> written the commit. If the committer can list the winning commits, Kernel then returns
+> `Committed` for the retry, because it finds its own earlier attempt. Otherwise the retry returns
+> `Conflicted`, and Kernel can't tell whether your append landed. Don't stage more rows before a
+> retry. A blind append succeeds when no other writer commits first.
 
 ## Blind appends
 

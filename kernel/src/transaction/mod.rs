@@ -1111,17 +1111,18 @@ impl CommittedTransaction {
 /// Kernel runs no conflict check, so the engine decides whether the transaction can retry. To
 /// retry an imperative update-table transaction, the engine:
 /// 1. Lists the winning commits.
-/// 2. Stops if [an earlier attempt landed], because the transaction is then committed.
-/// 3. Runs its own conflict checks against the winners' changes. With the `internal-api`
+/// 2. Runs its own conflict checks against the winners' changes. With the `internal-api`
 ///    feature, `winner_changes` lists them.
-/// 4. Gets [a rebased transaction], stages its changes again, and commits it.
+/// 3. Gets [a rebased transaction], stages its changes again, and commits it.
 ///
-/// Kernel can't check an attempt whose commit call returned `Err`, because that call gives no
-/// transaction.
+/// If an earlier attempt of this transaction landed at the target version, `commit` returns
+/// [`CommitResult::Committed`] instead of a conflict. If that check fails, for example because the
+/// committer can't list the winning commits, `commit` returns the conflict, and [a rebased
+/// transaction] still refuses a landed attempt that it finds. Kernel can't check an attempt whose
+/// commit call returned `Err`, because that call gives no transaction.
 ///
 /// [conflict version]: Self::conflict_version
 /// [winning commits]: Self::get_winning_commits
-/// [an earlier attempt landed]: Self::find_landed_attempt
 /// [a rebased transaction]: ConflictedTransaction::get_rebaseable
 #[derive(Debug)]
 pub struct ConflictedTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {

@@ -718,12 +718,10 @@ fn get_rebaseable_fails_when_an_attempt_landed() -> Result<()> {
     let txn = write_txn(
         engine,
         &latest_snapshot(engine, &url)?,
-        Box::new(LandThenFailCommitter),
+        Box::new(LandThenConflictCommitter(1.into())),
     )?;
-    let CommitResult::Retryable(retryable) = txn.commit(engine)? else {
-        panic!("expected a retryable result");
-    };
-    let conflicted = retryable.transaction.commit(engine)?.unwrap_conflicted();
+    // The check in `commit` can't list the winners, so `commit` returns the conflict.
+    let conflicted = txn.commit(engine)?.unwrap_conflicted();
     let winners = conflicted.get_winning_commits(engine)?;
 
     let result = conflicted.get_rebaseable(engine, &winners);

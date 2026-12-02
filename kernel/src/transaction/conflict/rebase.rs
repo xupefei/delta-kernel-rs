@@ -13,9 +13,8 @@ use crate::{Engine, KernelError, Result};
 impl ConflictedTransaction<UpdateTable, Imperative> {
     /// Returns a new transaction on the table after the last winner, with nothing staged.
     ///
-    /// Call this when the engine's own conflict checks allow a retry. Call
-    /// [`Self::find_landed_attempt`] first, and stop if it returns a version. This call drops
-    /// the transaction on any error, including the error for a landed attempt.
+    /// Call this when the engine's own conflict checks allow a retry. This call drops the
+    /// transaction on any error, including the error for an earlier attempt that landed.
     /// `winners` must come from [`Self::get_winning_commits`]. The new transaction reads the
     /// snapshot at [`WinningCommits::end_version`], so its commit tries the next version.
     ///
