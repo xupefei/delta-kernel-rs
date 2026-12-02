@@ -235,10 +235,10 @@ impl<STATE> Transaction<STATE, Imperative> {
         (commit_response, committer_start.elapsed())
     }
 
-    /// Returns [`CommitResponse::Committed`] for the commit at `version` if it is an earlier attempt
-    /// of this transaction, for example one whose response was lost. Otherwise, or if the check
-    /// fails with an error other than an IO error, it keeps the conflict. It fails with the IO
-    /// error, and if changes were staged after the first commit call.
+    /// Returns [`CommitResponse::Committed`] for the commit at `version` if it is an earlier
+    /// attempt of this transaction, for example one whose response was lost. Otherwise, or if the
+    /// check fails with an error other than an IO error, it keeps the conflict. It fails with the
+    /// IO error, and if changes were staged after the first commit call.
     fn check_landed_attempt(
         &self,
         engine: &dyn Engine,
@@ -250,9 +250,7 @@ impl<STATE> Transaction<STATE, Imperative> {
             .get_winning_commits(engine, table_root, version)
             .and_then(|winners| {
                 winners.validate_for_conflict(table_root, version)?;
-                // An earlier attempt can only be at the version that this attempt targets.
-                let first = winners.iter().take(1);
-                let landed = find_landed_winner(engine, first, &self.state.txn_id)?;
+                let landed = find_landed_winner(engine, &winners, &self.state.txn_id)?;
                 Ok(landed.map(|winner| winner.log_path.file_meta().clone()))
             });
         let file_meta = match landed {
@@ -260,7 +258,7 @@ impl<STATE> Transaction<STATE, Imperative> {
             Ok(None) => return Ok(CommitResponse::Conflict { version }),
             Err(error @ KernelError::IOError(_)) => return Err(error),
             Err(error) => {
-                debug!("Kept the conflict at version {version}: no landed-attempt check: {error}");
+                debug!("Kept the conflict at {version}: the landed-attempt check failed: {error}");
                 return Ok(CommitResponse::Conflict { version });
             }
         };

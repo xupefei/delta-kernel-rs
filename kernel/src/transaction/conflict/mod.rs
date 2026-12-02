@@ -26,7 +26,8 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// The transaction's committer lists the commits on each call. Kernel reads only the first
     /// winner's `commitInfo.txnId`. If it is this transaction's, an earlier attempt landed, and the
     /// call returns [`KernelError::InvalidTransactionState`]: the transaction is committed at that
-    /// version, and the engine must not check or retry it.
+    /// version, with the changes staged before its first commit call. The engine must not check or
+    /// retry it.
     ///
     /// This method borrows the transaction, so the engine can call it again after an error. The
     /// engine can retry after [`KernelError::IOError`]. Other errors, such as
@@ -40,9 +41,10 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
                 .committer
                 .get_winning_commits(engine, table_root, self.conflict_version)?;
         winners.validate_for_conflict(table_root, self.conflict_version)?;
-        if let Some(landed) = find_landed_winner(engine, winners.iter().take(1), &state.txn_id)? {
+        if let Some(landed) = find_landed_winner(engine, &winners, &state.txn_id)? {
             return Err(KernelError::invalid_transaction_state(format!(
-                "This transaction is committed at version {}: an earlier attempt landed there",
+                "An earlier attempt of this transaction landed at version {}: the transaction is \
+                 committed at that version, with the changes staged before its first commit call",
                 landed.version
             )));
         }
@@ -52,12 +54,11 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// Returns the version of the first winner if it is an earlier attempt of this transaction.
     ///
     /// Every commit attempt of a transaction writes the same `commitInfo.txnId`, and an attempt
-    /// can land although its commit call failed. All attempts of a transaction target one version,
-    /// so a landed attempt can only be the first winner. [`commit`](super::Transaction::commit) and
+    /// can land although its commit call failed. [`commit`](super::Transaction::commit) and
     /// [`Self::get_winning_commits`] run the same check.
     ///
-    /// `winners` must come from [`Self::get_winning_commits`]. A read error is returned
-    /// unchanged.
+    /// `winners` must start at the conflict version, as those of [`Self::get_winning_commits`] do.
+    /// A read error is returned unchanged.
     pub(crate) fn find_landed_attempt(
         &self,
         engine: &dyn Engine,
@@ -66,39 +67,43 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
         let state = &self.transaction.state;
         let table_root = state.effective_table_config.table_root();
         winners.validate_for_conflict(table_root, self.conflict_version)?;
-        let landed = find_landed_winner(engine, winners.iter().take(1), &state.txn_id)?;
+        let landed = find_landed_winner(engine, winners, &state.txn_id)?;
         Ok(landed.map(|winner| winner.version))
     }
 }
 
-/// Returns the first of `winners` whose `commitInfo.txnId` is `txn_id`.
+/// Returns the first winner if its `commitInfo.txnId` is `txn_id`.
 ///
-/// Kernel reads only `commitInfo.txnId` from each winner's JSON. A winner that holds `txn_id` and
-/// another `txnId` is an error, because it may not be an attempt of the transaction.
+/// Every attempt of a transaction targets its conflict version, so only the first winner can be a
+/// landed attempt. Kernel reads only `commitInfo.txnId` from its JSON. A winner that holds `txn_id`
+/// and another `txnId` is an error, because it may not be an attempt of the transaction.
 pub(crate) fn find_landed_winner<'a>(
     engine: &dyn Engine,
-    winners: impl IntoIterator<Item = &'a WinningCommit>,
+    winners: &'a WinningCommits,
     txn_id: &str,
 ) -> KernelResult<Option<&'a WinningCommit>> {
-    for winner in winners {
-        let files = slice::from_ref(winner.log_path.file_meta());
-        let schema = TXN_ID_SCHEMA.clone();
-        let mut txn_ids = TxnIdVisitor::default();
-        for actions in engine.json_handler().read_json_files(files, schema, None)? {
-            txn_ids.visit_rows_of(actions?.as_ref())?;
-        }
-        if txn_ids.0.iter().any(|id| id == txn_id) {
-            require!(
-                txn_ids.0.iter().all(|id| id == txn_id),
-                KernelError::generic(format!(
-                    "The winning commit at version {} holds this txnId and another txnId",
-                    winner.version
-                ))
-            );
-            return Ok(Some(winner));
-        }
+    let Some(winner) = winners.first() else {
+        return Ok(None);
+    };
+    let files = slice::from_ref(winner.log_path.file_meta());
+    let mut txn_ids = TxnIdVisitor::default();
+    for actions in engine
+        .json_handler()
+        .read_json_files(files, TXN_ID_SCHEMA.clone(), None)?
+    {
+        txn_ids.visit_rows_of(actions?.as_ref())?;
     }
-    Ok(None)
+    if !txn_ids.0.iter().any(|id| id == txn_id) {
+        return Ok(None);
+    }
+    require!(
+        txn_ids.0.iter().all(|id| id == txn_id),
+        KernelError::generic(format!(
+            "The winning commit at version {} holds this txnId and another txnId",
+            winner.version
+        ))
+    );
+    Ok(Some(winner))
 }
 
 static TXN_ID_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {

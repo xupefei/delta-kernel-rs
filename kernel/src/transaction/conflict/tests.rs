@@ -351,11 +351,11 @@ const OWN_TXN: &str = r#"{"commitInfo":{"txnId":"OWN"}}"#;
 #[case::own_txn_id_in_two_rows(vec![vec![OWN_TXN, OWN_TXN]], Ok(Some(1)))]
 #[case::unreadable_winner(vec![vec!["{not json"]], Err("Json error"))]
 #[case::other_txn_ids(
-    vec![vec![OTHER_TXN], vec![r#"{"commitInfo":{"txnId":"third"}}"#]],
+    vec![vec![OTHER_TXN, r#"{"commitInfo":{"txnId":"third"}}"#]],
     Ok(None)
 )]
 #[case::no_txn_id(
-    vec![vec![r#"{"txn":{"appId":"app","version":1}}"#], vec![r#"{"commitInfo":{}}"#]],
+    vec![vec![r#"{"txn":{"appId":"app","version":1}}"#, r#"{"commitInfo":{}}"#]],
     Ok(None)
 )]
 #[case::own_and_other_txn_id_in_one_winner(
@@ -371,7 +371,7 @@ fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
     write_raw_winners(&url, &winners, "OWN");
     let winners = FileSystemCommitter::new().get_winning_commits(engine, &url, 1)?;
 
-    let landed = super::find_landed_winner(engine, winners.iter().take(1), "OWN");
+    let landed = super::find_landed_winner(engine, &winners, "OWN");
 
     match expected {
         Ok(version) => assert_eq!(landed?.map(|winner| winner.version), version),
@@ -431,7 +431,24 @@ fn get_winning_commits_refuses_a_landed_attempt_that_commit_could_not_check() ->
         matches!(&result, Err(KernelError::InvalidTransactionState(_))),
         "unexpected result: {result:?}"
     );
-    assert_result_error_with_message(result, "committed at version 1");
+    assert_result_error_with_message(result, "landed at version 1: the transaction is committed");
+    Ok(())
+}
+
+#[test]
+fn get_winning_commits_refuses_a_landed_create_table_attempt() -> Result<()> {
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let url = Url::from_directory_path(tempdir.path()).unwrap();
+    let engine = SyncEngine::new();
+    let schema = crate::unit_test_utils::test_schema_flat();
+    let committer = Box::new(LandThenConflictCommitter(1.into(), false));
+    let txn = crate::transaction::create_table::create_table(url.as_str(), schema, "e", true)
+        .build(&engine, committer)?;
+    let conflicted = txn.commit(&engine)?.unwrap_conflicted();
+
+    let result = conflicted.get_winning_commits(&engine);
+
+    assert_result_error_with_message(result, "landed at version 0");
     Ok(())
 }
 
