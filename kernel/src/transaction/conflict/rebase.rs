@@ -2,6 +2,7 @@
 
 use crate::committer::WinningCommits;
 use crate::snapshot::{Snapshot, SnapshotRef};
+use crate::table_configuration::TableConfiguration;
 use crate::transaction::builder::update_table::{update_table_span, write_table_config};
 use crate::transaction::{
     ConflictedTransaction, Imperative, Transaction, TransactionState, UpdateTable,
@@ -21,7 +22,8 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
     /// The new transaction keeps the operation and its parameters, the engine info,
     /// `data_change`, the blind-append flag, the `txnId`, the committer, the dedup-validation
     /// setting, and the correlation and operation IDs. It takes a new commit timestamp. It keeps
-    /// the column-default, CHECK-constraint, generated-column and row-tracking preservation
+    /// this transaction's schema change, with the refusal in `# Errors`. It keeps the
+    /// column-default, CHECK-constraint, generated-column and row-tracking preservation
     /// acknowledgements only if the metadata and protocol at the last winner equal those of the
     /// read snapshot.
     ///
@@ -33,8 +35,9 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
     ///
     /// # Errors
     ///
-    /// [`KernelError::Unsupported`] if this transaction changes the schema or the protocol.
-    /// Kernel can't apply such a change to another snapshot.
+    /// [`KernelError::Unsupported`] if this transaction changes the schema or the protocol, and the
+    /// metadata or protocol at the last winner differ from those of the read snapshot. Kernel
+    /// doesn't apply such a change onto a winner's change.
     /// [`KernelError::InvalidTransactionState`] if an earlier attempt of this transaction landed.
     pub fn get_rebaseable(
         self,
@@ -64,30 +67,39 @@ fn rebase_state(
     old: TransactionState,
     winners: &WinningCommits,
 ) -> Result<TransactionState> {
-    if old.should_emit_metadata || old.should_emit_protocol {
-        return Err(KernelError::unsupported(
-            "A rebase cannot apply a schema, table property or protocol change to another \
-             snapshot",
-        )
-        .into());
-    }
     let read_snapshot = old.read_snapshot_opt.as_ref().ok_or_else(|| {
         KernelError::internal_error("A rebase needs the read snapshot of the transaction")
     })?;
     let latest = build_latest_snapshot(engine, read_snapshot, winners)?;
-    let effective_table_config = write_table_config(&latest)?;
+    let latest_config = write_table_config(&latest)?;
     let physical_clustering_columns = latest.reader().get_physical_clustering_columns(engine)?;
     let read_config = read_snapshot.table_configuration();
-    let same_rules = read_config.metadata() == effective_table_config.metadata()
-        && read_config.protocol() == effective_table_config.protocol();
+    let same_rules = read_config.metadata() == latest_config.metadata()
+        && read_config.protocol() == latest_config.protocol();
+    let changes_table = old.should_emit_metadata || old.should_emit_protocol;
+    if changes_table && !same_rules {
+        return Err(KernelError::unsupported(
+            "A rebase cannot apply a schema or protocol change after the winners changed the \
+             metadata or the protocol",
+        )
+        .into());
+    }
+    // The winners kept the metadata and the protocol, so this transaction's own change applies to
+    // the latest version as it is. Its schema operations only relax the schema, so the winners'
+    // files stay valid.
+    let effective_table_config = if changes_table {
+        TableConfiguration::try_new_from(&old.effective_table_config, None, None, latest.version())?
+    } else {
+        latest_config
+    };
     Ok(TransactionState {
         span: update_table_span(&latest),
         operation_id: old.operation_id,
         correlation_id: old.correlation_id,
         read_snapshot_opt: Some(latest),
         effective_table_config,
-        should_emit_protocol: false,
-        should_emit_metadata: false,
+        should_emit_protocol: old.should_emit_protocol,
+        should_emit_metadata: old.should_emit_metadata,
         committer: old.committer,
         operation: old.operation,
         operation_parameters: old.operation_parameters,

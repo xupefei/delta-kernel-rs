@@ -506,28 +506,47 @@ fn get_rebaseable_keeps_the_rule_acknowledgements_only_if_metadata_and_protocol_
     Ok(())
 }
 
-#[test]
-fn get_rebaseable_refuses_a_schema_change() -> Result<()> {
+#[rstest]
+#[case::no_rule_change(None)]
+#[case::metadata_change(Some(write_append_only_winner as fn(&Url)))]
+#[case::protocol_change(Some(write_protocol_only_winner as fn(&Url)))]
+fn get_rebaseable_keeps_a_schema_change_only_if_metadata_and_protocol_are_unchanged(
+    #[case] write_raw_winner: Option<fn(&Url)>,
+) -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
     let txn = latest_snapshot(engine, &url)?
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("extra", DataType::INTEGER))
         .build(engine, Box::new(FileSystemCommitter::new()))?;
-    commit_winner(engine, &url)?;
+    match write_raw_winner {
+        Some(write_raw_winner) => write_raw_winner(&url),
+        None => _ = commit_winner(engine, &url)?,
+    }
     let conflicted = txn.commit(engine)?.unwrap_conflicted();
     let winners = conflicted.get_winning_commits(engine)?;
 
     let result = conflicted.get_rebaseable(engine, &winners);
 
-    assert!(
-        matches!(
-            &result,
-            Err(crate::Error::Kernel(KernelError::Unsupported(_)))
-        ),
-        "unexpected result: {result:?}"
-    );
-    assert_result_error_with_message(result, "cannot apply a schema");
+    if write_raw_winner.is_some() {
+        assert!(
+            matches!(
+                &result,
+                Err(crate::Error::Kernel(KernelError::Unsupported(_)))
+            ),
+            "unexpected result: {result:?}"
+        );
+        assert_result_error_with_message(result, "cannot apply a schema or protocol change");
+        return Ok(());
+    }
+    let mut rebased = result?;
+    assert!(rebased.state.should_emit_metadata);
+    let schema = rebased.state.effective_table_config.logical_schema();
+    assert!(schema.field("extra").is_some());
+    // The pre-commit checks run again on the rebased transaction.
+    remove_all_files(engine, &mut rebased)?;
+    let result = rebased.commit(engine);
+    assert_result_error_with_message(result, "ALTER TABLE cannot include data-file actions");
     Ok(())
 }
 
