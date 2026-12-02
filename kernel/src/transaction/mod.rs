@@ -1010,14 +1010,14 @@ pub struct PostCommitStats {
 ///
 /// The commit result can be one of the following:
 /// - [`CommitResult::Committed`]: the transaction was successfully committed. It is also the
-///   result for an earlier attempt of this transaction that landed, see [`Transaction::commit`].
+///   result for an earlier attempt of this transaction that landed. See [`Transaction::commit`].
 ///   [PostCommitStats] and in the future a post-commit snapshot can be obtained from the committed
 ///   transaction.
-/// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. Rebase it
-///   before you retry it, see [`ConflictedTransaction`]. If an earlier attempt of it landed, don't
-///   retry it at all, see [`Transaction::commit`].
+/// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. To retry
+///   an update-table transaction, rebase it first. See [`ConflictedTransaction`]. If an earlier
+///   attempt of it landed, don't retry it at all. See [`Transaction::commit`].
 /// - [`CommitResult::Retryable`]: a transient IO error occurred during the commit. This
-///   transaction can be retried without rebasing, a bounded number of times, see
+///   transaction can be retried without rebasing, a bounded number of times. See
 ///   [`Transaction::commit`].
 #[derive(Debug)]
 #[must_use]
@@ -1145,7 +1145,7 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
 /// can be recovered with `RetryableTransaction::transaction` and retried without rebasing. The
 /// associated error can be inspected via `RetryableTransaction::error`.
 ///
-/// Don't stage more changes before the retry, see [`Transaction::commit`] for a retry after an
+/// Don't stage more changes before the retry. See [`Transaction::commit`] for a retry after an
 /// attempt that landed.
 #[derive(Debug)]
 pub struct RetryableTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {

@@ -395,7 +395,7 @@ fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
     match expected {
         Ok(version) => assert_eq!(landed?.map(|winner| winner.version), version),
         Err(is_expected) => {
-            let error = landed.map(|_| ()).unwrap_err();
+            let error = landed.unwrap_err();
             assert!(is_expected(&error), "unexpected error: {error}");
         }
     }
@@ -437,7 +437,7 @@ fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
     true
 )]
 #[case::foreign_winner(Box::new(FileSystemCommitter::new()), Some(OTHER_TXN), None, false)]
-#[case::foreign_winner_reported_later(
+#[case::foreign_winner_reported_later_version(
     Box::new(LandThenConflictCommitter(0.into(), None.into(), 1)),
     Some(OTHER_TXN),
     None,
@@ -445,6 +445,12 @@ fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
 )]
 #[case::no_winner_discovery(
     Box::new(LandThenConflictCommitter(usize::MAX.into(), None.into(), 0)),
+    None,
+    None,
+    false
+)]
+#[case::no_winner_discovery_reported_later_version(
+    Box::new(LandThenConflictCommitter(usize::MAX.into(), None.into(), 1)),
     None,
     None,
     false
@@ -518,7 +524,7 @@ fn assert_landed_error(error: KernelError, staged_more: bool) {
         (error @ KernelError::AmbiguousLandedAttempt { version: 1 }, true) => {
             let message = error.to_string();
             assert!(
-                message.contains("staged after the first commit"),
+                message.contains("staged after the first commit call"),
                 "{message}"
             );
         }

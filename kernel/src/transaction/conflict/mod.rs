@@ -24,7 +24,7 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// version that the committer observes.
     ///
     /// The transaction's committer lists the commits on each call. Kernel reads only the first
-    /// winner's `commitInfo.txnId`, for the check of [`commit`](super::Transaction::commit).
+    /// winner's `commitInfo.txnId`, to find an earlier attempt of this transaction.
     ///
     /// This method borrows the transaction, so the engine can call it again after an error. The
     /// committer's errors are returned unchanged. The engine can retry after
@@ -53,8 +53,8 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
         Ok(winners)
     }
 
-    /// Returns the version of the first winner if it is an earlier attempt of this transaction, by
-    /// the check of [`commit`](super::Transaction::commit).
+    /// Returns the version of the first winner if it is an earlier attempt of this transaction. See
+    /// [`commit`](super::Transaction::commit).
     ///
     /// `winners` must start at the conflict version, as those of [`Self::get_winning_commits`] do.
     /// A read error is returned unchanged.

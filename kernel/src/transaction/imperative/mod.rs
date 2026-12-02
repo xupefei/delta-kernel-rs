@@ -92,13 +92,16 @@ impl<STATE> Transaction<STATE, Imperative> {
     ///   [`CommitResult::Retryable`] with a [`KernelError::IOError`], so that the retry checks
     ///   again. Bound the retries. After the bound, the outcome is unknown: report a failure, and
     ///   don't rebuild the rows.
-    /// - If the check fails otherwise, for example because the committer has no winner discovery,
-    ///   `commit` returns [`CommitResult::Conflicted`]. If the committer can list the winning
-    ///   commits, [`get_winning_commits`](super::ConflictedTransaction::get_winning_commits)
-    ///   checks again and returns [`KernelError::AlreadyCommitted`] or
-    ///   [`KernelError::AmbiguousLandedAttempt`] for a landed attempt.
+    /// - If it holds another `txnId`, `commit` returns [`CommitResult::Conflicted`].
+    /// - If the check fails with another error, `commit` returns [`CommitResult::Conflicted`]. A
+    ///   committer without winner discovery gives such an error. With a committer that can list
+    ///   the winning commits,
+    ///   [`get_winning_commits`](super::ConflictedTransaction::get_winning_commits) checks again
+    ///   and returns [`KernelError::AlreadyCommitted`] or [`KernelError::AmbiguousLandedAttempt`]
+    ///   for a landed attempt.
     ///
     /// The conflict and the check use the target version, whatever version the committer reports.
+    ///
     /// Kernel keeps the `txnId` only in memory. A rebased transaction keeps it, but a transaction
     /// built again, for example after a restart, gets a new one and can't find its earlier
     /// attempts. A commit call that returns `Err` may have landed, and it gives no transaction to
@@ -129,10 +132,9 @@ impl<STATE> Transaction<STATE, Imperative> {
     )]
     pub fn commit(mut self, engine: &dyn Engine) -> KernelResult<CommitResult<STATE>> {
         let commit_start = Instant::now();
-        let generation = self.state.staging_generation;
         self.state
             .first_attempt_generation
-            .get_or_insert(generation);
+            .get_or_insert(self.state.staging_generation);
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
@@ -258,7 +260,7 @@ impl<STATE> Transaction<STATE, Imperative> {
     }
 
     /// Returns [`CommitResponse::Committed`] if the commit at `version` is an earlier attempt of
-    /// this transaction, and the conflict at `version` otherwise. [`Self::commit`] gives the
+    /// this transaction, and the conflict at `version` otherwise. See [`Self::commit`] for the
     /// errors.
     fn check_landed_attempt(
         &self,
@@ -289,7 +291,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         };
         require!(
             !self.state.staged_after_first_attempt(),
-            self.state.landed_attempt_error(version)
+            KernelError::ambiguous_landed_attempt(version)
         );
         Ok(CommitResponse::Committed { file_meta })
     }
