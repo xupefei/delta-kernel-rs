@@ -13,6 +13,7 @@ use delta_kernel::committer::{
 };
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::schema::{DataType, StructField};
 use delta_kernel::transaction::{CommitResult, Transaction, UpdateTableOperation};
 use delta_kernel::{
     Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Snapshot,
@@ -21,7 +22,9 @@ use delta_kernel::{
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
-use test_utils::{create_table_and_load_snapshot, insert_data, read_scan, test_table_setup};
+use test_utils::{
+    create_table_and_load_snapshot, insert_data, insert_data_with, read_scan, test_table_setup,
+};
 use url::Url;
 
 use crate::common::write_utils::get_simple_int_schema;
@@ -183,5 +186,48 @@ async fn engine_loop_commits_an_append_once(
 
     assert_eq!(outcome, expected_outcome);
     assert_eq!(sorted_rows(&engine, &url)?, expected_rows);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn rebase_keeps_a_schema_change_after_a_winning_blind_append(
+    #[values(&[][..], &[("delta.columnMapping.mode", "name")][..])] properties: &[(&str, &str)],
+) -> TestResult {
+    let (_tempdir, table_path, engine) = test_table_setup()?;
+    let schema = get_simple_int_schema();
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), properties)?;
+    let url = snapshot.table_root().clone();
+    let txn = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(StructField::nullable("extra", DataType::STRING))
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let rows = vec![Arc::new(Int32Array::from(vec![10])) as _];
+    let committer = Box::new(FileSystemCommitter::new());
+    let winner = insert_data_with(snapshot, &engine, rows, committer, "WRITE", true, true).await?;
+    winner.unwrap_committed();
+    let CommitResult::Conflicted(conflicted) = txn.commit(engine.as_ref())? else {
+        panic!("expected a conflict");
+    };
+    let winners = conflicted.get_winning_commits(engine.as_ref())?;
+
+    let rebased = conflicted.get_rebaseable(engine.as_ref(), &winners)?;
+    let committed = rebased.commit(engine.as_ref())?.unwrap_committed();
+
+    assert_eq!(committed.commit_version(), 2);
+    let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
+    assert!(snapshot.schema().field("extra").is_some());
+    assert_eq!(
+        committed.post_commit_snapshot().unwrap().schema(),
+        snapshot.schema()
+    );
+    let batches = read_scan(&snapshot.scan_builder().build()?, engine.clone())?;
+    let [batch] = batches.as_slice() else {
+        panic!("expected one batch, got {}", batches.len());
+    };
+    assert_eq!(batch.column(0).as_primitive::<Int32Type>().values(), &[10]);
+    assert_eq!(batch.column(1).null_count(), 1);
     Ok(())
 }
