@@ -245,12 +245,12 @@ match txn.commit(&engine)? {
 > commits, the retry returns `Committed` for that commit. Otherwise, the retry returns `Conflicted`,
 > and Kernel can't tell whether your append landed. Check the table for your rows before you append
 > again. After a restart, Kernel can't find an earlier attempt, because a new transaction gets a new
-> transaction ID (`txnId`).
+> transaction ID (`txnId`). After a restart, use a `txn` application ID (`with_transaction_id`) to
+> make the retry idempotent.
 >
 > Don't stage more rows before a retry. If an earlier attempt landed, the retry fails with
-> `KernelError::LandedWithoutLaterChanges`. Kernel can't tell which attempt landed, so the landed
-> commit may not hold the extra rows. Don't write the first attempt's rows again. Check the table
-> for the extra rows before you write them in a new transaction.
+> `KernelError::AmbiguousLandedAttempt`, because Kernel can't tell which of your rows the landed
+> commit holds. Report a failure, and don't rebuild the rows.
 >
 > If the landed-attempt check fails with an IO or storage error, `commit` returns `Retryable`
 > again. Bound your retries. After the bound, report a failure, and don't rebuild the rows in a new

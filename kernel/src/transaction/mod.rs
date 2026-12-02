@@ -1122,14 +1122,8 @@ impl CommittedTransaction {
 ///    feature, `winner_changes` lists them.
 /// 3. Gets [a rebased transaction], stages its changes again, and commits it.
 ///
-/// If an earlier attempt of this transaction landed at the target version, and the committer can
-/// list the winning commits, `commit` returns [`CommitResult::Committed`] instead of a conflict. If
-/// changes were staged after the first commit call, it returns
-/// [`KernelError::LandedWithoutLaterChanges`] instead. If the check fails with an IO or storage
-/// error, `commit` returns [`CommitResult::Retryable`]. If it fails otherwise, `commit` returns the
-/// conflict. Kernel can't check an attempt whose commit call returned `Err`, because that call
-/// gives no transaction. The check finds only attempts made by this transaction in memory, so after
-/// a restart it can't find an earlier attempt.
+/// If an earlier attempt of this transaction landed, the engine must not retry it, see
+/// [`Transaction::commit`].
 ///
 /// [conflict version]: Self::conflict_version
 /// [winning commits]: Self::get_winning_commits
