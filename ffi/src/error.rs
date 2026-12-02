@@ -89,6 +89,7 @@ pub enum FFIKernelError {
     TableAlreadyExistsAtPath = 54,
     CommitRangeError = 55,
     InvalidIntervalError = 56,
+    AlreadyCommitted = 57,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -127,6 +128,7 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::EmptyLog => FFIKernelError::EmptyLogError,
             KernelError::MissingVersion(_) => FFIKernelError::MissingVersionError,
             KernelError::StartVersionNotFound { .. } => FFIKernelError::StartVersionNotFound,
+            KernelError::AlreadyCommitted { .. } => FFIKernelError::AlreadyCommitted,
             KernelError::UnpublishedVersion(_) => FFIKernelError::UnpublishedVersionError,
             KernelError::DeletionVector(_) => FFIKernelError::DeletionVectorError,
             KernelError::InvalidUrl(_) => FFIKernelError::InvalidUrlError,
@@ -399,7 +401,8 @@ impl From<EngineExecError> for KernelError {
             | FFIKernelError::LogHistoryError
             | FFIKernelError::MissingVersionError
             | FFIKernelError::UnpublishedVersionError
-            | FFIKernelError::StartVersionNotFound) => {
+            | FFIKernelError::StartVersionNotFound
+            | FFIKernelError::AlreadyCommitted) => {
                 KernelError::generic(format!("engine execution error ({code:?}): {message}"))
             }
             #[cfg(feature = "default-engine-base")]
@@ -569,6 +572,22 @@ mod error_code_tests {
             err,
             KernelError::TableAlreadyExistsAtPath(path) if path == "memory:///table"
         ));
+    }
+
+    #[test]
+    fn already_committed_error_has_stable_ffi_mapping() {
+        let error = KernelError::already_committed(3u64);
+        assert_eq!(
+            FFIKernelError::from(error),
+            FFIKernelError::AlreadyCommitted
+        );
+        assert_eq!(FFIKernelError::AlreadyCommitted as i32, 57);
+        let message = KernelError::already_committed(3u64).to_string();
+        assert!(message.contains("landed at version 3"), "{message}");
+
+        let err: KernelError = exec_error(FFIKernelError::AlreadyCommitted, "3").into();
+        let expected = "engine execution error (AlreadyCommitted): 3";
+        assert!(matches!(err, KernelError::Generic(message) if message == expected));
     }
 
     #[test]

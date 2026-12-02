@@ -350,6 +350,19 @@ pub enum KernelError {
         earliest: Version,
     },
 
+    /// An earlier commit attempt of the transaction landed at `version`, so the transaction is
+    /// committed there. Load a snapshot at `version` for the post-commit state, and don't check or
+    /// commit the transaction again. The commit holds the changes staged before the first commit
+    /// call. Changes staged after it are not in the table.
+    #[error(
+        "An earlier attempt of this transaction landed at version {version}: the transaction is \
+         committed at that version"
+    )]
+    AlreadyCommitted {
+        /// The version that holds the earlier attempt.
+        version: Version,
+    },
+
     /// A table version required by an operation has not been published to the Delta log.
     ///
     /// The payload is the first unpublished version.
@@ -611,6 +624,12 @@ impl KernelError {
 
     pub fn unsupported(msg: impl ToString) -> Self {
         Self::Unsupported(msg.to_string())
+    }
+    /// Creates a [`KernelError::AlreadyCommitted`] for the version of a landed earlier attempt.
+    pub fn already_committed(version: impl Into<Version>) -> Self {
+        Self::AlreadyCommitted {
+            version: version.into(),
+        }
     }
     pub fn change_data_feed_unsupported(version: impl Into<Version>) -> Self {
         Self::ChangeDataFeedUnsupported(version.into())

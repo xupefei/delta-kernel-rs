@@ -24,15 +24,17 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// version that the committer observes.
     ///
     /// The transaction's committer lists the commits on each call. Kernel reads only the first
-    /// winner's `commitInfo.txnId`. If it is this transaction's, an earlier attempt landed, and the
-    /// call returns [`KernelError::InvalidTransactionState`]: the transaction is committed at that
-    /// version, with the changes staged before its first commit call. The engine must not check or
-    /// retry it.
+    /// winner's `commitInfo.txnId`, to find an earlier attempt of this transaction.
     ///
     /// This method borrows the transaction, so the engine can call it again after an error. The
     /// engine can retry after [`KernelError::IOError`]. Other errors, such as
     /// `KernelError::ObjectStore`, are returned unchanged. A committer without winner discovery
     /// returns [`KernelError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::AlreadyCommitted`] if the first winner is an earlier attempt of this
+    /// transaction.
     pub fn get_winning_commits(&self, engine: &dyn Engine) -> KernelResult<WinningCommits> {
         let state = &self.transaction.state;
         let table_root = state.effective_table_config.table_root();
@@ -42,11 +44,7 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
                 .get_winning_commits(engine, table_root, self.conflict_version)?;
         winners.validate_for_conflict(table_root, self.conflict_version)?;
         if let Some(landed) = find_landed_winner(engine, &winners, &state.txn_id)? {
-            return Err(KernelError::invalid_transaction_state(format!(
-                "An earlier attempt of this transaction landed at version {}: the transaction is \
-                 committed at that version, with the changes staged before its first commit call",
-                landed.version
-            )));
+            return Err(KernelError::already_committed(landed.version));
         }
         Ok(winners)
     }

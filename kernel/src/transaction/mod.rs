@@ -1006,13 +1006,15 @@ pub struct PostCommitStats {
 ///   one whose response was lost. [PostCommitStats] and in the future a post-commit snapshot can
 ///   be obtained from the committed transaction.
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
-///   transaction must be rebased before retrying. See [`ConflictedTransaction`].
+///   transaction must be rebased before retrying. See [`ConflictedTransaction`]. If an earlier
+///   attempt of it landed and the committer can list the winning commits,
+///   [`ConflictedTransaction::get_winning_commits`] returns [`KernelError::AlreadyCommitted`].
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
 ///   transaction can be retried without rebasing. If the failed attempt wrote its commit, a retry
 ///   that reaches the write returns [`CommitResult::Committed`], if the committer can list the
 ///   winning commits. It is also the result when the check for a landed earlier attempt fails
-///   with an IO error. A commit that returns `Err` may have landed, and Kernel then gives no
-///   transaction to retry.
+///   with an IO error, so bound the number of retries. A commit that returns `Err` may have
+///   landed, and Kernel then gives no transaction to retry.
 #[derive(Debug)]
 #[must_use]
 pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {

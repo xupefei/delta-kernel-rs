@@ -381,18 +381,25 @@ fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
 }
 
 #[rstest]
-#[case::lost_response(Box::new(LandThenFailCommitter), None, true)]
-#[case::storage_retry(Box::new(LandThenConflictCommitter(0.into(), false)), None, true)]
-#[case::listing_io_error(Box::new(LandThenConflictCommitter(1.into(), true)), None, true)]
-#[case::foreign_winner(Box::new(FileSystemCommitter::new()), Some(OTHER_TXN), false)]
+#[case::lost_response(Box::new(LandThenFailCommitter), None, Some("after the write"), true)]
+#[case::storage_retry(Box::new(LandThenConflictCommitter(0.into(), false)), None, None, true)]
+#[case::listing_io_error(
+    Box::new(LandThenConflictCommitter(1.into(), true)),
+    None,
+    Some("simulated listing error"),
+    true
+)]
+#[case::foreign_winner(Box::new(FileSystemCommitter::new()), Some(OTHER_TXN), None, false)]
 #[case::no_winner_discovery(
     Box::new(LandThenConflictCommitter(usize::MAX.into(), false)),
+    None,
     None,
     false
 )]
 fn commit_checks_the_target_version_for_a_landed_attempt(
     #[case] committer: Box<dyn Committer>,
     #[case] winner: Option<&str>,
+    #[case] retryable_error: Option<&str>,
     #[case] committed: bool,
 ) -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
@@ -403,7 +410,15 @@ fn commit_checks_the_target_version_for_a_landed_attempt(
     }
 
     let mut result = txn.commit(engine)?;
-    if let CommitResult::Retryable(retryable) = result {
+    if let Some(message) = retryable_error {
+        let CommitResult::Retryable(retryable) = result else {
+            panic!("expected a retryable result");
+        };
+        assert!(
+            retryable.error.to_string().contains(message),
+            "{}",
+            retryable.error
+        );
         result = retryable.transaction.commit(engine)?;
     }
 
@@ -428,10 +443,9 @@ fn get_winning_commits_refuses_a_landed_attempt_that_commit_could_not_check() ->
     let result = conflicted.get_winning_commits(engine);
 
     assert!(
-        matches!(&result, Err(KernelError::InvalidTransactionState(_))),
+        matches!(&result, Err(KernelError::AlreadyCommitted { version: 1 })),
         "unexpected result: {result:?}"
     );
-    assert_result_error_with_message(result, "landed at version 1: the transaction is committed");
     Ok(())
 }
 
@@ -448,7 +462,10 @@ fn get_winning_commits_refuses_a_landed_create_table_attempt() -> Result<()> {
 
     let result = conflicted.get_winning_commits(&engine);
 
-    assert_result_error_with_message(result, "landed at version 0");
+    assert!(
+        matches!(&result, Err(KernelError::AlreadyCommitted { version: 0 })),
+        "unexpected result: {result:?}"
+    );
     Ok(())
 }
 
