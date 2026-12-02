@@ -40,14 +40,14 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
     /// doesn't apply such a change onto a winner's change.
     /// [`KernelError::AlreadyCommitted`] if an earlier attempt of this transaction landed, or
     /// [`KernelError::InvalidTransactionState`] instead if changes were staged after the first
-    /// commit call.
+    /// commit call, which the landed attempt may not hold.
     pub fn get_rebaseable(
         self,
         engine: &dyn Engine,
         winners: &WinningCommits,
     ) -> Result<Transaction<UpdateTable, Imperative>> {
         if let Some(version) = self.find_landed_attempt(engine, winners)? {
-            return Err(self.landed_attempt_error(version).into());
+            return Err(self.transaction.state.landed_attempt_error(version).into());
         }
         let state = self.transaction.state;
         Ok(Transaction {

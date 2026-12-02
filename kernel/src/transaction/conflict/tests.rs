@@ -802,31 +802,22 @@ fn get_rebaseable_refuses_a_winner_with_an_unsupported_writer_feature() -> Resul
     Ok(())
 }
 
-#[test]
-fn get_rebaseable_fails_when_an_attempt_landed() -> Result<()> {
+#[rstest]
+fn get_rebaseable_fails_when_an_attempt_landed(
+    #[values(false, true)] staged_more: bool,
+) -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
-    let txn = write_txn(
-        engine,
-        &latest_snapshot(engine, &url)?,
-        Box::new(LandThenConflictCommitter(1.into(), false.into())),
-    )?;
-    // The check in `commit` can't list the winners, so `commit` returns the conflict.
-    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+    let conflicted = landed_conflict(engine, &url, staged_more)?;
     // `get_winning_commits` refuses the landed attempt, so list the winners directly.
     let winners = FileSystemCommitter::new().get_winning_commits(engine, &url, 1)?;
 
     let result = conflicted.get_rebaseable(engine, &winners);
 
-    assert!(
-        matches!(
-            &result,
-            Err(crate::Error::Kernel(KernelError::AlreadyCommitted {
-                version: 1
-            }))
-        ),
-        "unexpected result: {result:?}"
-    );
+    let Err(crate::Error::Kernel(error)) = result else {
+        panic!("expected a kernel error");
+    };
+    assert_landed_error(error, staged_more);
     Ok(())
 }
 
