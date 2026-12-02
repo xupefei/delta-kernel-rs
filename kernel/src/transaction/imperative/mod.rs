@@ -86,16 +86,16 @@ impl<STATE> Transaction<STATE, Imperative> {
     /// - If it holds this transaction's `txnId`, an earlier attempt landed, and `commit` returns
     ///   [`CommitResult::Committed`] for it.
     /// - If changes were also staged after the first commit call, `commit` returns
-    ///   [`KernelError::AmbiguousLandedAttempt`]. Kernel can't tell which staged changes the
-    ///   landed commit holds. Report a failure, and don't rebuild the rows.
+    ///   [`KernelError::AmbiguousLandedAttempt`]. Kernel can't tell which staged changes the landed
+    ///   commit holds. Report a failure, and don't rebuild the rows.
     /// - If the check fails with an IO or storage error, `commit` returns
     ///   [`CommitResult::Retryable`] with a [`KernelError::IOError`], so that the retry checks
     ///   again. Bound the retries. After the bound, the outcome is unknown: report a failure, and
     ///   don't rebuild the rows.
     /// - If it holds another `txnId`, `commit` returns [`CommitResult::Conflicted`].
     /// - If the check fails with another error, `commit` returns [`CommitResult::Conflicted`]. A
-    ///   committer without winner discovery gives such an error. With a committer that can list
-    ///   the winning commits,
+    ///   committer without winner discovery gives such an error. With a committer that can list the
+    ///   winning commits,
     ///   [`get_winning_commits`](super::ConflictedTransaction::get_winning_commits) checks again
     ///   and returns [`KernelError::AlreadyCommitted`] or [`KernelError::AmbiguousLandedAttempt`]
     ///   for a landed attempt.
