@@ -330,7 +330,7 @@ fn get_winning_commits_returns_the_committer_error_unchanged(
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
     let txn = write_txn(engine, &latest_snapshot(engine, &url)?, committer)?;
-    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+    let conflicted = txn.into_conflicted(1);
 
     let error = conflicted.get_winning_commits(engine).unwrap_err();
 
