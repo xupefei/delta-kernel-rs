@@ -81,7 +81,8 @@ impl<STATE> Transaction<STATE, Imperative> {
     /// On a conflict, `commit` asks the committer for the commit at the target version. If that
     /// commit holds this transaction's `txnId`, an earlier attempt landed, and `commit` returns
     /// [`CommitResult::Committed`] for it. If changes were staged after the first commit call, it
-    /// returns [`KernelError::InvalidTransactionState`] instead.
+    /// returns [`KernelError::InvalidTransactionState`] instead. If the check fails with an IO
+    /// error, `commit` returns [`CommitResult::Retryable`], so that the retry checks again.
     #[instrument(
         parent = &self.state.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -236,7 +237,8 @@ impl<STATE> Transaction<STATE, Imperative> {
 
     /// Returns [`CommitResponse::Committed`] for the commit at `version` if it is an earlier attempt
     /// of this transaction, for example one whose response was lost. Otherwise, or if the check
-    /// fails, it keeps the conflict. It fails if changes were staged after the first commit call.
+    /// fails with an error other than an IO error, it keeps the conflict. It fails with the IO
+    /// error, and if changes were staged after the first commit call.
     fn check_landed_attempt(
         &self,
         engine: &dyn Engine,
@@ -256,6 +258,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         let file_meta = match landed {
             Ok(Some(file_meta)) => file_meta,
             Ok(None) => return Ok(CommitResponse::Conflict { version }),
+            Err(error @ KernelError::IOError(_)) => return Err(error),
             Err(error) => {
                 debug!("Kept the conflict at version {version}: no landed-attempt check: {error}");
                 return Ok(CommitResponse::Conflict { version });

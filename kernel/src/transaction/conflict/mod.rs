@@ -23,7 +23,11 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// Lists the commits that won the conflict, from [`Self::conflict_version`] through the latest
     /// version that the committer observes.
     ///
-    /// The transaction's committer lists the commits on each call. Kernel reads no commit actions.
+    /// The transaction's committer lists the commits on each call. Kernel reads only the first
+    /// winner's `commitInfo.txnId`. If it is this transaction's, an earlier attempt landed, and the
+    /// call returns [`KernelError::InvalidTransactionState`]: the transaction is committed at that
+    /// version, and the engine must not check or retry it.
+    ///
     /// This method borrows the transaction, so the engine can call it again after an error. The
     /// engine can retry after [`KernelError::IOError`]. Other errors, such as
     /// `KernelError::ObjectStore`, are returned unchanged. A committer without winner discovery
@@ -36,15 +40,21 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
                 .committer
                 .get_winning_commits(engine, table_root, self.conflict_version)?;
         winners.validate_for_conflict(table_root, self.conflict_version)?;
+        if let Some(landed) = find_landed_winner(engine, winners.iter().take(1), &state.txn_id)? {
+            return Err(KernelError::invalid_transaction_state(format!(
+                "This transaction is committed at version {}: an earlier attempt landed there",
+                landed.version
+            )));
+        }
         Ok(winners)
     }
 
-    /// Returns the version of the first winner that is an earlier attempt of this transaction.
+    /// Returns the version of the first winner if it is an earlier attempt of this transaction.
     ///
     /// Every commit attempt of a transaction writes the same `commitInfo.txnId`, and an attempt
-    /// can land although its commit call failed. [`commit`](super::Transaction::commit) checks the
-    /// commit at its target version. [`Self::get_rebaseable`] runs this on all winners, so it also
-    /// finds a landed attempt when the check in `commit` failed.
+    /// can land although its commit call failed. All attempts of a transaction target one version,
+    /// so a landed attempt can only be the first winner. [`commit`](super::Transaction::commit) and
+    /// [`Self::get_winning_commits`] run the same check.
     ///
     /// `winners` must come from [`Self::get_winning_commits`]. A read error is returned
     /// unchanged.
@@ -56,7 +66,7 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
         let state = &self.transaction.state;
         let table_root = state.effective_table_config.table_root();
         winners.validate_for_conflict(table_root, self.conflict_version)?;
-        let landed = find_landed_winner(engine, winners, &state.txn_id)?;
+        let landed = find_landed_winner(engine, winners.iter().take(1), &state.txn_id)?;
         Ok(landed.map(|winner| winner.version))
     }
 }

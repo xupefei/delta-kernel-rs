@@ -93,9 +93,10 @@ impl Committer for IoErrorListingCommitter {
 }
 
 /// Writes each commit with a [`FileSystemCommitter`], and then reports a conflict at its version,
-/// as a storage client that retries a landed write does. The first `n` winner listings fail as a
-/// committer without winner discovery does, where `n` is the count.
-struct LandThenConflictCommitter(std::cell::Cell<usize>);
+/// as a storage client that retries a landed write does. The first `n` winner listings fail,
+/// where `n` is the count: with an IO error if the flag is set, else as a committer without winner
+/// discovery does.
+struct LandThenConflictCommitter(std::cell::Cell<usize>, bool);
 
 impl Committer for LandThenConflictCommitter {
     fn commit(
@@ -117,7 +118,10 @@ impl Committer for LandThenConflictCommitter {
     ) -> KernelResult<WinningCommits> {
         if let Some(remaining) = self.0.get().checked_sub(1) {
             self.0.set(remaining);
-            return Err(KernelError::unsupported("no winner discovery"));
+            return Err(match self.1 {
+                true => KernelError::IOError(std::io::Error::other("simulated listing error")),
+                false => KernelError::unsupported("no winner discovery"),
+            });
         }
         FileSystemCommitter::new().get_winning_commits(engine, table_root, conflict_version)
     }
@@ -344,8 +348,7 @@ const OTHER_TXN: &str = r#"{"commitInfo":{"txnId":"other"}}"#;
 const OWN_TXN: &str = r#"{"commitInfo":{"txnId":"OWN"}}"#;
 
 #[rstest]
-#[case::own_txn_id_in_the_second_winner(vec![vec![OTHER_TXN], vec![OWN_TXN]], Ok(Some(2)))]
-#[case::own_txn_id_in_two_rows(vec![vec![OTHER_TXN], vec![OWN_TXN, OWN_TXN]], Ok(Some(2)))]
+#[case::own_txn_id_in_two_rows(vec![vec![OWN_TXN, OWN_TXN]], Ok(Some(1)))]
 #[case::unreadable_winner(vec![vec!["{not json"]], Err("Json error"))]
 #[case::other_txn_ids(
     vec![vec![OTHER_TXN], vec![r#"{"commitInfo":{"txnId":"third"}}"#]],
@@ -359,25 +362,19 @@ const OWN_TXN: &str = r#"{"commitInfo":{"txnId":"OWN"}}"#;
     vec![vec![OTHER_TXN, OWN_TXN]],
     Err("holds this txnId and another txnId")
 )]
-fn find_landed_attempt_matches_the_txn_id_of_each_winner(
+fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
     #[case] winners: Vec<Vec<&str>>,
     #[case] expected: KernelResult<Option<Version>, &str>,
 ) -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
-    let txn = write_txn(
-        engine,
-        &latest_snapshot(engine, &url)?,
-        Box::new(FileSystemCommitter::new()),
-    )?;
-    write_raw_winners(&url, &winners, &txn.state.txn_id);
-    let conflicted = txn.commit(engine)?.unwrap_conflicted();
-    let winners = conflicted.get_winning_commits(engine)?;
+    write_raw_winners(&url, &winners, "OWN");
+    let winners = FileSystemCommitter::new().get_winning_commits(engine, &url, 1)?;
 
-    let landed = conflicted.find_landed_attempt(engine, &winners);
+    let landed = super::find_landed_winner(engine, winners.iter().take(1), "OWN");
 
     match expected {
-        Ok(version) => assert_eq!(landed?, version),
+        Ok(version) => assert_eq!(landed?.map(|winner| winner.version), version),
         Err(message) => assert_result_error_with_message(landed, message),
     }
     Ok(())
@@ -385,9 +382,14 @@ fn find_landed_attempt_matches_the_txn_id_of_each_winner(
 
 #[rstest]
 #[case::lost_response(Box::new(LandThenFailCommitter), None, true)]
-#[case::storage_retry(Box::new(LandThenConflictCommitter(0.into())), None, true)]
+#[case::storage_retry(Box::new(LandThenConflictCommitter(0.into(), false)), None, true)]
+#[case::listing_io_error(Box::new(LandThenConflictCommitter(1.into(), true)), None, true)]
 #[case::foreign_winner(Box::new(FileSystemCommitter::new()), Some(OTHER_TXN), false)]
-#[case::no_winner_discovery(Box::new(LandThenConflictCommitter(usize::MAX.into())), None, false)]
+#[case::no_winner_discovery(
+    Box::new(LandThenConflictCommitter(usize::MAX.into(), false)),
+    None,
+    false
+)]
 fn commit_checks_the_target_version_for_a_landed_attempt(
     #[case] committer: Box<dyn Committer>,
     #[case] winner: Option<&str>,
@@ -412,6 +414,24 @@ fn commit_checks_the_target_version_for_a_landed_attempt(
     } else {
         assert_eq!(result.unwrap_conflicted().conflict_version(), 1);
     }
+    Ok(())
+}
+
+#[test]
+fn get_winning_commits_refuses_a_landed_attempt_that_commit_could_not_check() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let committer = Box::new(LandThenConflictCommitter(1.into(), false));
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?, committer)?;
+    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+
+    let result = conflicted.get_winning_commits(engine);
+
+    assert!(
+        matches!(&result, Err(KernelError::InvalidTransactionState(_))),
+        "unexpected result: {result:?}"
+    );
+    assert_result_error_with_message(result, "committed at version 1");
     Ok(())
 }
 

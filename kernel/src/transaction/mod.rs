@@ -1010,8 +1010,8 @@ pub struct PostCommitStats {
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
 ///   transaction can be retried without rebasing. If the failed attempt wrote its commit, a retry
 ///   that reaches the write returns [`CommitResult::Committed`], if the committer can list the
-///   winning commits. A commit that returns `Err` may have landed, and Kernel then gives no
-///   transaction to retry.
+///   winning commits. It is also the result when that check fails with an IO error. A commit that
+///   returns `Err` may have landed, and Kernel then gives no transaction to retry.
 #[derive(Debug)]
 #[must_use]
 pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
