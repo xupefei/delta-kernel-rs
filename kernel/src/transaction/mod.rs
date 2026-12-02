@@ -79,6 +79,11 @@ mod update_table;
 mod write_state;
 
 pub use bound_write_context::BoundWriteContext;
+#[internal_api]
+#[cfg_attr(not(feature = "internal-api"), allow(unused_imports))]
+pub(crate) use conflict::changes::{
+    DomainChange, FileChange, FileChangeKind, FileEntry, WinnerChanges,
+};
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
 pub use exec_mode::{ExecutionMode, Imperative};
@@ -1106,7 +1111,8 @@ impl CommittedTransaction {
 /// retry an imperative update-table transaction, the engine:
 /// 1. Lists the winning commits.
 /// 2. Stops if [an earlier attempt landed], because the transaction is then committed.
-/// 3. Runs its own conflict checks against the winners' actions.
+/// 3. Runs its own conflict checks against the winners' changes. With the `internal-api`
+///    feature, `winner_changes` lists them.
 /// 4. Gets [a rebased transaction], stages its changes again, and commits it.
 ///
 /// Kernel can't check an attempt whose commit call returned `Err`, because that call gives no

@@ -11,9 +11,16 @@ use crate::committer::{
 };
 use crate::engine::sync::SyncEngine;
 use crate::engine_data::FilteredEngineData;
-use crate::schema::{DataType, StructField};
+use crate::expressions::Scalar;
+use crate::schema::{DataType, StructField, schema_ref};
+use crate::table_properties::COLUMN_MAPPING_MODE;
+use crate::transaction::create_table::create_table;
+use crate::transaction::data_layout::DataLayout;
 use crate::transaction::exec_mode::StagedDataChanges as _;
-use crate::transaction::{CommitResult, Transaction, UpdateTableOperation};
+use crate::transaction::{
+    CommitResult, DomainChange, FileChange, FileChangeKind, FileEntry, Transaction,
+    UpdateTableOperation, WinnerChanges,
+};
 use crate::unit_test_utils::{assert_result_error_with_message, copy_test_table};
 use crate::{
     Engine, KernelError, KernelResult, KernelResultIterator, Result, Snapshot, SnapshotRef, Version,
@@ -605,5 +612,257 @@ fn get_rebaseable_commit_reruns_the_pre_commit_checks_on_the_new_snapshot() -> R
     let result = rebased.commit(engine);
 
     assert_result_error_with_message(result, "Append-only tables cannot remove files");
+    Ok(())
+}
+
+// === winner_changes ===
+
+/// Conflicts a write on the table at `url` with raw winners from version 1, and lists their
+/// changes.
+fn raw_winner_changes(
+    engine: &dyn Engine,
+    url: &Url,
+    winners: &[Vec<&str>],
+) -> Result<Vec<WinnerChanges>> {
+    let snapshot = latest_snapshot(engine, url)?;
+    let txn = write_txn(engine, &snapshot, Box::new(FileSystemCommitter::new()))?;
+    write_raw_winners(url, winners, "");
+    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+    let winners = conflicted.get_winning_commits(engine)?;
+    Ok(conflicted.winner_changes(engine, &winners)?)
+}
+
+/// A file change for the file `name` under the table directory.
+fn file_change(
+    url: &Url,
+    kind: FileChangeKind,
+    name: &str,
+    data_change: bool,
+    partition_values: &[(&str, Scalar)],
+) -> FileChange {
+    let path = Url::from_file_path(url.to_file_path().unwrap().join(name)).unwrap();
+    let partition_values = partition_values
+        .iter()
+        .map(|(column, value)| (column.to_string(), value.clone()))
+        .collect();
+    FileChange {
+        kind,
+        data_change,
+        file: FileEntry {
+            path,
+            partition_values,
+        },
+    }
+}
+
+const REMOVE_A: &str = r#"{"remove":{"path":"a.parquet","partitionValues":{},"dataChange":true}}"#;
+const ADD_A_WITH_DV: &str = concat!(
+    r#"{"add":{"path":"a.parquet","partitionValues":{},"size":1,"modificationTime":1,"#,
+    r#""dataChange":true,"deletionVector":{"storageType":"u","#,
+    r#""pathOrInlineDv":"ab^-aqEH.-t@S}K{vb[*k^","offset":4,"sizeInBytes":40,"cardinality":6}}}"#,
+);
+const ADD_ENCODED: &str = concat!(
+    r#"{"add":{"path":"a%20b.parquet","partitionValues":{},"size":1,"modificationTime":1,"#,
+    r#""dataChange":false}}"#,
+);
+const BLIND_APPEND_INFO: &str = r#"{"commitInfo":{"operation":"WRITE","isBlindAppend":true}}"#;
+const DELETE_INFO: &str = r#"{"commitInfo":{"operation":"DELETE"}}"#;
+const EMPTY_INFO: &str = r#"{"commitInfo":{}}"#;
+
+#[rstest]
+#[case::dv_update(vec![vec![REMOVE_A, ADD_A_WITH_DV]], |url: &Url| vec![WinnerChanges {
+    files: vec![
+        file_change(url, FileChangeKind::Remove, "a.parquet", true, &[]),
+        file_change(url, FileChangeKind::Add, "a.parquet", true, &[]),
+    ],
+    ..WinnerChanges::new(1)
+}])]
+#[case::metadata_and_protocol(
+    vec![vec![
+        r#"{"metaData":{"id":"other"}}"#,
+        r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#,
+    ]],
+    |_: &Url| vec![WinnerChanges {
+        changes_metadata: true,
+        changes_protocol: true,
+        ..WinnerChanges::new(1)
+    }]
+)]
+#[case::txn_and_domains(
+    vec![vec![
+        r#"{"txn":{"appId":"app","version":3}}"#,
+        r#"{"domainMetadata":{"domain":"app.added","configuration":"{}","removed":false}}"#,
+        r#"{"domainMetadata":{"domain":"app.removed","configuration":"","removed":true}}"#,
+    ]],
+    |_: &Url| vec![WinnerChanges {
+        app_ids: vec!["app".to_string()],
+        domains: vec![
+            DomainChange { domain: "app.added".to_string(), removed: false },
+            DomainChange { domain: "app.removed".to_string(), removed: true },
+        ],
+        ..WinnerChanges::new(1)
+    }]
+)]
+#[case::blind_append_with_an_encoded_path(
+    vec![vec![BLIND_APPEND_INFO, ADD_ENCODED]],
+    |url: &Url| vec![WinnerChanges {
+        operation: Some("WRITE".to_string()),
+        is_blind_append: true,
+        files: vec![file_change(url, FileChangeKind::Add, "a b.parquet", false, &[])],
+        ..WinnerChanges::new(1)
+    }]
+)]
+#[case::empty_commit_info(vec![vec![EMPTY_INFO]], |_: &Url| vec![WinnerChanges::new(1)])]
+#[case::two_winners_in_version_order(vec![vec![BLIND_APPEND_INFO], vec![DELETE_INFO]], |_: &Url| {
+    vec![
+        WinnerChanges {
+            operation: Some("WRITE".to_string()),
+            is_blind_append: true,
+            ..WinnerChanges::new(1)
+        },
+        WinnerChanges { operation: Some("DELETE".to_string()), ..WinnerChanges::new(2) },
+    ]
+})]
+fn winner_changes_reads_the_actions_of_each_winner(
+    #[case] winners: Vec<Vec<&str>>,
+    #[case] expected: fn(&Url) -> Vec<WinnerChanges>,
+) -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+
+    let changes = raw_winner_changes(engine.as_ref(), &url, &winners)?;
+
+    assert_eq!(changes, expected(&url));
+    Ok(())
+}
+
+#[rstest]
+#[case::two_commit_infos(vec![vec![EMPTY_INFO, DELETE_INFO]], "more than one commitInfo action")]
+#[case::unreadable_winner(vec![vec!["{not json"]], "Json error")]
+fn winner_changes_fails_on_an_invalid_winner(
+    #[case] winners: Vec<Vec<&str>>,
+    #[case] message: &str,
+) -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+
+    let result = raw_winner_changes(engine.as_ref(), &url, &winners);
+
+    assert_result_error_with_message(result, message);
+    Ok(())
+}
+
+/// Creates a table partitioned by an integer column `id` and a string column `name`. Returns the
+/// physical names of the two columns.
+fn setup_partitioned_table(
+    engine: &dyn Engine,
+    url: &Url,
+    column_mapping: &str,
+) -> Result<[String; 2]> {
+    let schema = schema_ref! {
+        nullable "id": INTEGER,
+        nullable "name": STRING,
+        nullable "value": LONG,
+    };
+    let snapshot = create_table(url.as_str(), schema, "test-engine", true)
+        .with_table_properties([(COLUMN_MAPPING_MODE, column_mapping)])
+        .with_data_layout(DataLayout::partitioned(["id", "name"]))
+        .build(engine, Box::new(FileSystemCommitter::new()))?
+        .commit(engine)?
+        .unwrap_post_commit_snapshot();
+    let mode = snapshot.table_configuration().column_mapping_mode();
+    let physical_name = |column| {
+        let field = snapshot.schema().field(column).unwrap().clone();
+        field.physical_name(mode).to_string()
+    };
+    Ok([physical_name("id"), physical_name("name")])
+}
+
+#[rstest]
+fn winner_changes_parses_the_partition_values_with_the_column_types(
+    #[values("none", "name")] column_mapping: &str,
+) -> Result<()> {
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let url = Url::from_directory_path(tempdir.path()).unwrap();
+    let engine = SyncEngine::new();
+    let [id, name] = setup_partitioned_table(&engine, &url, column_mapping)?;
+    assert_eq!(id == "id", column_mapping == "none");
+    let add = serde_json::json!({ "add": {
+        "path": "a.parquet",
+        "partitionValues": { &id: "7", &name: "x" },
+        "size": 1,
+        "modificationTime": 1,
+        "dataChange": true,
+    }});
+    let remove = serde_json::json!({ "remove": {
+        "path": "b.parquet",
+        "partitionValues": { &id: "8", &name: null },
+        "dataChange": false,
+    }});
+    let actions = [add.to_string(), remove.to_string()];
+
+    let changes = raw_winner_changes(
+        &engine,
+        &url,
+        &[actions.iter().map(String::as_str).collect()],
+    )?;
+
+    let added = [
+        (id.as_str(), Scalar::Integer(7)),
+        (name.as_str(), Scalar::String("x".into())),
+    ];
+    let removed = [
+        (id.as_str(), Scalar::Integer(8)),
+        (name.as_str(), Scalar::Null(DataType::STRING)),
+    ];
+    let files = vec![
+        file_change(&url, FileChangeKind::Add, "a.parquet", true, &added),
+        file_change(&url, FileChangeKind::Remove, "b.parquet", false, &removed),
+    ];
+    assert_eq!(
+        changes,
+        vec![WinnerChanges {
+            files,
+            ..WinnerChanges::new(1)
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn winner_changes_fails_on_a_remove_without_partition_values_of_a_partitioned_table() -> Result<()>
+{
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let url = Url::from_directory_path(tempdir.path()).unwrap();
+    let engine = SyncEngine::new();
+    setup_partitioned_table(&engine, &url, "none")?;
+    let remove = r#"{"remove":{"path":"b.parquet","dataChange":true}}"#;
+
+    let result = raw_winner_changes(&engine, &url, &[vec![remove]]);
+
+    assert_result_error_with_message(result, "file action without partitionValues: b.parquet");
+    Ok(())
+}
+
+#[test]
+fn winner_changes_rejects_the_winners_of_another_conflict() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let (_, other_url, _other_tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let conflict = |url: &Url| -> Result<_> {
+        let snapshot = latest_snapshot(engine, url)?;
+        let txn = write_txn(engine, &snapshot, Box::new(FileSystemCommitter::new()))?;
+        commit_winner(engine, url)?;
+        Ok(txn.commit(engine)?.unwrap_conflicted())
+    };
+    let conflicted = conflict(&url)?;
+    let later_winners = conflict(&url)?.get_winning_commits(engine)?;
+    let other_table_winners = conflict(&other_url)?.get_winning_commits(engine)?;
+
+    let result = conflicted.winner_changes(engine, &later_winners);
+    assert!(
+        matches!(result, Err(KernelError::StartVersionNotFound { .. })),
+        "unexpected result: {result:?}"
+    );
+    let result = conflicted.winner_changes(engine, &other_table_winners);
+    assert_result_error_with_message(result, "different table");
     Ok(())
 }
