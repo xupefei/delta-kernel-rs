@@ -242,10 +242,10 @@ match txn.commit(&engine)? {
 > transaction. Your connector runs its own conflict checks. A `Retryable` result may already have
 > written the commit. If the committer can list the winning commits, Kernel then returns
 > `Committed` for the retry, because it finds its own earlier attempt. If that check fails,
-> `get_winning_commits` returns `InvalidTransactionState` for an append that landed: the append is
-> committed. With a committer that can't list the winning commits, the retry returns `Conflicted`,
-> and Kernel can't tell whether your append landed. Don't stage more rows before a retry. A blind
-> append succeeds when no other writer commits first.
+> `get_winning_commits` returns `KernelError::AlreadyCommitted` for an append that landed: the
+> append is committed. With a committer that can't list the winning commits, the retry returns
+> `Conflicted`, and Kernel can't tell whether your append landed. Don't stage more rows before a
+> retry. A blind append succeeds when no other writer commits first.
 
 ## Blind appends
 

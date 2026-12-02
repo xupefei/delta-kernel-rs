@@ -784,13 +784,12 @@ fn get_rebaseable_fails_when_an_attempt_landed() -> Result<()> {
     assert!(
         matches!(
             &result,
-            Err(crate::Error::Kernel(KernelError::InvalidTransactionState(
-                _
-            )))
+            Err(crate::Error::Kernel(KernelError::AlreadyCommitted {
+                version: 1
+            }))
         ),
         "unexpected result: {result:?}"
     );
-    assert_result_error_with_message(result, "landed at version 1");
     Ok(())
 }
 

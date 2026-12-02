@@ -1121,7 +1121,8 @@ impl CommittedTransaction {
 /// If an earlier attempt of this transaction landed at the target version, `commit` returns
 /// [`CommitResult::Committed`] instead of a conflict. If that check fails with an IO error,
 /// `commit` returns [`CommitResult::Retryable`]. If it fails otherwise, `commit` returns the
-/// conflict, and [winning commits] refuses a landed attempt, so the engine never checks its own
+/// conflict. If the committer can list the winning commits, [winning commits] then refuses a
+/// landed attempt with [`KernelError::AlreadyCommitted`], so the engine never checks its own
 /// commit. Kernel can't check an attempt whose commit call returned `Err`, because that call gives
 /// no transaction.
 ///

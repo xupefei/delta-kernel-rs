@@ -38,18 +38,14 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
     /// [`KernelError::Unsupported`] if this transaction changes the schema or the protocol, and the
     /// metadata or protocol at the last winner differ from those of the read snapshot. Kernel
     /// doesn't apply such a change onto a winner's change.
-    /// [`KernelError::InvalidTransactionState`] if an earlier attempt of this transaction landed.
+    /// [`KernelError::AlreadyCommitted`] if an earlier attempt of this transaction landed.
     pub fn get_rebaseable(
         self,
         engine: &dyn Engine,
         winners: &WinningCommits,
     ) -> Result<Transaction<UpdateTable, Imperative>> {
         if let Some(version) = self.find_landed_attempt(engine, winners)? {
-            return Err(KernelError::invalid_transaction_state(format!(
-                "An earlier attempt of this transaction landed at version {version}. Do not commit \
-                 it again."
-            ))
-            .into());
+            return Err(KernelError::already_committed(version).into());
         }
         let state = self.transaction.state;
         Ok(Transaction {
