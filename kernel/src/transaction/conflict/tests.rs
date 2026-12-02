@@ -801,7 +801,7 @@ fn get_rebaseable_fails_when_an_attempt_landed() -> Result<()> {
     let txn = write_txn(
         engine,
         &latest_snapshot(engine, &url)?,
-        Box::new(LandThenConflictCommitter(1.into(), false)),
+        Box::new(LandThenConflictCommitter(1.into(), false.into())),
     )?;
     // The check in `commit` can't list the winners, so `commit` returns the conflict.
     let conflicted = txn.commit(engine)?.unwrap_conflicted();

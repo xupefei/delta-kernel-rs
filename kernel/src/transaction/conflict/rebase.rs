@@ -38,14 +38,16 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
     /// [`KernelError::Unsupported`] if this transaction changes the schema or the protocol, and the
     /// metadata or protocol at the last winner differ from those of the read snapshot. Kernel
     /// doesn't apply such a change onto a winner's change.
-    /// [`KernelError::AlreadyCommitted`] if an earlier attempt of this transaction landed.
+    /// [`KernelError::AlreadyCommitted`] if an earlier attempt of this transaction landed, or
+    /// [`KernelError::InvalidTransactionState`] instead if changes were staged after the first
+    /// commit call.
     pub fn get_rebaseable(
         self,
         engine: &dyn Engine,
         winners: &WinningCommits,
     ) -> Result<Transaction<UpdateTable, Imperative>> {
         if let Some(version) = self.find_landed_attempt(engine, winners)? {
-            return Err(KernelError::already_committed(version).into());
+            return Err(self.landed_attempt_error(version).into());
         }
         let state = self.transaction.state;
         Ok(Transaction {
@@ -107,6 +109,7 @@ fn rebase_state(
         // The rebased commit is a new attempt, so it takes its own commit timestamp.
         commit_timestamp: current_time_ms()?,
         txn_id: old.txn_id,
+        staged_after_first_attempt: false,
         user_domain_metadata_additions: Vec::new(),
         system_domain_metadata_additions: Vec::new(),
         provided_row_tracking_high_water_mark: None,
