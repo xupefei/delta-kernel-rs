@@ -738,11 +738,12 @@ fn get_rebaseable_fails_when_an_attempt_landed() -> Result<()> {
     let txn = write_txn(
         engine,
         &latest_snapshot(engine, &url)?,
-        Box::new(LandThenConflictCommitter(1.into())),
+        Box::new(LandThenConflictCommitter(1.into(), false)),
     )?;
     // The check in `commit` can't list the winners, so `commit` returns the conflict.
     let conflicted = txn.commit(engine)?.unwrap_conflicted();
-    let winners = conflicted.get_winning_commits(engine)?;
+    // `get_winning_commits` refuses the landed attempt, so list the winners directly.
+    let winners = FileSystemCommitter::new().get_winning_commits(engine, &url, 1)?;
 
     let result = conflicted.get_rebaseable(engine, &winners);
 

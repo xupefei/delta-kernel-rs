@@ -1116,10 +1116,11 @@ impl CommittedTransaction {
 /// 3. Gets [a rebased transaction], stages its changes again, and commits it.
 ///
 /// If an earlier attempt of this transaction landed at the target version, `commit` returns
-/// [`CommitResult::Committed`] instead of a conflict. If that check fails, for example because the
-/// committer can't list the winning commits, `commit` returns the conflict, and [a rebased
-/// transaction] still refuses a landed attempt that it finds. Kernel can't check an attempt whose
-/// commit call returned `Err`, because that call gives no transaction.
+/// [`CommitResult::Committed`] instead of a conflict. If that check fails with an IO error,
+/// `commit` returns [`CommitResult::Retryable`]. If it fails otherwise, `commit` returns the
+/// conflict, and [winning commits] refuses a landed attempt, so the engine never checks its own
+/// commit. Kernel can't check an attempt whose commit call returned `Err`, because that call gives
+/// no transaction.
 ///
 /// [conflict version]: Self::conflict_version
 /// [winning commits]: Self::get_winning_commits
