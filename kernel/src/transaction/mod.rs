@@ -1117,8 +1117,8 @@ impl CommittedTransaction {
 /// Kernel runs no conflict check, so the engine decides whether the transaction can retry. To
 /// retry an imperative update-table transaction, the engine:
 /// 1. Lists the winning commits.
-/// 2. Runs its own conflict checks against the winners' changes. With the `internal-api`
-///    feature, `winner_changes` lists them.
+/// 2. Runs its own conflict checks against the winners' changes. With the `internal-api` feature,
+///    `winner_changes` lists them.
 /// 3. Gets [a rebased transaction], stages its changes again, and commits it.
 ///
 /// If an earlier attempt of this transaction landed, the engine must not retry it. See
