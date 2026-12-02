@@ -1001,16 +1001,17 @@ pub struct PostCommitStats {
 /// error occurred, the result is Err(KernelError).
 ///
 /// The commit result can be one of the following:
-/// - [`CommitResult::Committed`]: the transaction was successfully committed. [PostCommitStats] and
-///   in the future a post-commit snapshot can be obtained from the committed transaction.
+/// - [`CommitResult::Committed`]: the transaction was successfully committed. It is also the
+///   result when an earlier attempt of this transaction landed at the target version, for example
+///   one whose response was lost. [PostCommitStats] and in the future a post-commit snapshot can
+///   be obtained from the committed transaction.
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
-///   transaction must be rebased before retrying, unless
-///   [`ConflictedTransaction::find_landed_attempt`] returns a version. See
-///   [`ConflictedTransaction`].
+///   transaction must be rebased before retrying. See [`ConflictedTransaction`].
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
 ///   transaction can be retried without rebasing. If the failed attempt wrote its commit, a retry
-///   that reaches the write returns [`CommitResult::Conflicted`]. A commit that returns `Err` may
-///   have landed, and Kernel then gives no transaction to check.
+///   that reaches the write returns [`CommitResult::Committed`], if the committer can list the
+///   winning commits. A commit that returns `Err` may have landed, and Kernel then gives no
+///   transaction to retry.
 #[derive(Debug)]
 #[must_use]
 pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
@@ -1139,9 +1140,10 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
 /// can be recovered with `RetryableTransaction::transaction` and retried without rebasing. The
 /// associated error can be inspected via `RetryableTransaction::error`.
 ///
-/// If the failed attempt wrote its commit, a retry that reaches the write returns a conflict at
-/// that version. Call [`ConflictedTransaction::find_landed_attempt`] on that conflict before you
-/// rebase.
+/// If the failed attempt wrote its commit, a retry that reaches the write returns
+/// [`CommitResult::Committed`] for that version, if the committer can list the winning commits.
+/// Don't stage more changes after the first commit call: if an attempt landed, `commit` then fails
+/// with [`KernelError::InvalidTransactionState`].
 #[derive(Debug)]
 pub struct RetryableTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// The transaction that failed to commit due to a retryable error.
@@ -1273,6 +1275,7 @@ mod tests {
                     remove_files_metadata,
                     dv_matched_files,
                     num_dv_updates,
+                    first_attempt_staged,
                 },
             _state: _,
         } = transaction;
@@ -1308,6 +1311,7 @@ mod tests {
         assert!(!row_tracking_preservation_acknowledged);
         assert!(!is_blind_append);
         assert!(dv_matched_files.is_empty());
+        assert!(first_attempt_staged.is_none());
         assert_eq!(num_dv_updates, 0);
         #[cfg(feature = "adaptive-metadata-in-dev")]
         assert!(manifest_write.is_none());

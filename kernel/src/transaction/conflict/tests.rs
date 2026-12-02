@@ -92,6 +92,49 @@ impl Committer for IoErrorListingCommitter {
     }
 }
 
+/// Writes each commit with a [`FileSystemCommitter`], and then reports a conflict at its version,
+/// as a storage client that retries a landed write does. The first `n` winner listings fail as a
+/// committer without winner discovery does, where `n` is the count.
+struct LandThenConflictCommitter(std::cell::Cell<usize>);
+
+impl Committer for LandThenConflictCommitter {
+    fn commit(
+        &self,
+        engine: &dyn Engine,
+        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        let version = commit_metadata.version();
+        FileSystemCommitter::new().commit(engine, actions, commit_metadata)?;
+        Ok(CommitResponse::Conflict { version })
+    }
+
+    fn get_winning_commits(
+        &self,
+        engine: &dyn Engine,
+        table_root: &Url,
+        conflict_version: Version,
+    ) -> KernelResult<WinningCommits> {
+        if let Some(remaining) = self.0.get().checked_sub(1) {
+            self.0.set(remaining);
+            return Err(KernelError::unsupported("no winner discovery"));
+        }
+        FileSystemCommitter::new().get_winning_commits(engine, table_root, conflict_version)
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(
+        &self,
+        _engine: &dyn Engine,
+        _publish_metadata: PublishMetadata,
+    ) -> KernelResult<()> {
+        Ok(())
+    }
+}
+
 /// Writes each commit with a [`FileSystemCommitter`], and then reports an IO error for it.
 struct LandThenFailCommitter;
 
@@ -302,7 +345,7 @@ const OWN_TXN: &str = r#"{"commitInfo":{"txnId":"OWN"}}"#;
 
 #[rstest]
 #[case::own_txn_id_in_the_second_winner(vec![vec![OTHER_TXN], vec![OWN_TXN]], Ok(Some(2)))]
-#[case::own_txn_id_in_two_rows(vec![vec![OWN_TXN, OWN_TXN]], Ok(Some(1)))]
+#[case::own_txn_id_in_two_rows(vec![vec![OTHER_TXN], vec![OWN_TXN, OWN_TXN]], Ok(Some(2)))]
 #[case::unreadable_winner(vec![vec!["{not json"]], Err("Json error"))]
 #[case::other_txn_ids(
     vec![vec![OTHER_TXN], vec![r#"{"commitInfo":{"txnId":"third"}}"#]],
@@ -340,8 +383,90 @@ fn find_landed_attempt_matches_the_txn_id_of_each_winner(
     Ok(())
 }
 
+#[rstest]
+#[case::lost_response(Box::new(LandThenFailCommitter), None, true)]
+#[case::storage_retry(Box::new(LandThenConflictCommitter(0.into())), None, true)]
+#[case::foreign_winner(Box::new(FileSystemCommitter::new()), Some(OTHER_TXN), false)]
+#[case::no_winner_discovery(Box::new(LandThenConflictCommitter(usize::MAX.into())), None, false)]
+fn commit_checks_the_target_version_for_a_landed_attempt(
+    #[case] committer: Box<dyn Committer>,
+    #[case] winner: Option<&str>,
+    #[case] committed: bool,
+) -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?, committer)?;
+    if let Some(winner) = winner {
+        write_raw_winners(&url, &[vec![winner]], "");
+    }
+
+    let mut result = txn.commit(engine)?;
+    if let CommitResult::Retryable(retryable) = result {
+        result = retryable.transaction.commit(engine)?;
+    }
+
+    if committed {
+        let committed = result.unwrap_committed();
+        assert_eq!(committed.commit_version(), 1);
+        assert_eq!(committed.post_commit_snapshot().unwrap().version(), 1);
+    } else {
+        assert_eq!(result.unwrap_conflicted().conflict_version(), 1);
+    }
+    Ok(())
+}
+
+/// The post-commit snapshot of a landed attempt holds the in-commit timestamp of the landed commit,
+/// because every attempt of a transaction computes the same one.
 #[test]
-fn find_landed_attempt_finds_an_attempt_whose_commit_call_failed() -> Result<()> {
+fn commit_of_a_landed_attempt_keeps_the_in_commit_timestamp() -> Result<()> {
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let url = Url::from_directory_path(tempdir.path()).unwrap();
+    let engine = SyncEngine::new();
+    let schema = crate::unit_test_utils::test_schema_flat();
+    let ict = [("delta.enableInCommitTimestamps", "true")];
+    let snapshot = crate::transaction::create_table::create_table(url.as_str(), schema, "e", true)
+        .with_table_properties(ict)
+        .build(&engine, Box::new(FileSystemCommitter::new()))?
+        .commit(&engine)?
+        .unwrap_post_commit_snapshot();
+    let txn = write_txn(&engine, &snapshot, Box::new(LandThenFailCommitter))?;
+    let CommitResult::Retryable(retryable) = txn.commit(&engine)? else {
+        panic!("expected a retryable result");
+    };
+
+    let committed = retryable
+        .transaction
+        .commit(&engine)?
+        .unwrap_post_commit_snapshot();
+
+    let landed = latest_snapshot(&engine, &url)?;
+    assert_eq!(committed.version(), landed.version());
+    let ict = |snapshot: &SnapshotRef| snapshot.reader().get_in_commit_timestamp(&engine);
+    assert_eq!(ict(&committed)?, ict(&landed)?);
+    assert!(ict(&landed)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn commit_returns_committed_for_a_landed_create_table_attempt() -> Result<()> {
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let url = Url::from_directory_path(tempdir.path()).unwrap();
+    let engine = SyncEngine::new();
+    let schema = crate::unit_test_utils::test_schema_flat();
+    let txn = crate::transaction::create_table::create_table(url.as_str(), schema, "e", true)
+        .build(&engine, Box::new(LandThenFailCommitter))?;
+    let CommitResult::Retryable(retryable) = txn.commit(&engine)? else {
+        panic!("expected a retryable result");
+    };
+
+    let committed = retryable.transaction.commit(&engine)?.unwrap_committed();
+
+    assert_eq!(committed.commit_version(), 0);
+    Ok(())
+}
+
+#[test]
+fn commit_fails_for_a_landed_attempt_after_more_changes_were_staged() -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
     let txn = write_txn(
@@ -352,12 +477,17 @@ fn find_landed_attempt_finds_an_attempt_whose_commit_call_failed() -> Result<()>
     let CommitResult::Retryable(retryable) = txn.commit(engine)? else {
         panic!("expected a retryable result");
     };
-    let conflicted = retryable.transaction.commit(engine)?.unwrap_conflicted();
-    assert_eq!(conflicted.conflict_version(), 1);
-    let winners = conflicted.get_winning_commits(engine)?;
+    let txn = retryable
+        .transaction
+        .with_transaction_id("app".to_string(), 1);
 
-    // The first attempt wrote version 1 with the txnId that the retry also uses.
-    assert_eq!(conflicted.find_landed_attempt(engine, &winners)?, Some(1));
+    let result = txn.commit(engine);
+
+    assert!(
+        matches!(&result, Err(KernelError::InvalidTransactionState(_))),
+        "unexpected result: {result:?}"
+    );
+    assert_result_error_with_message(result, "staged after the first commit attempt");
     Ok(())
 }
 
