@@ -70,7 +70,7 @@ pub(crate) struct DomainChange {
 /// A deletion-vector update shows as a remove and an add of the same path. Kernel maps the
 /// action's physical partition column names with the read snapshot's schema. The partition values
 /// are unknown for a `remove` without `partitionValues`, and for every file of a winner at or after
-/// the first winner in the range with a `metaData` action.
+/// the first winner in the range with a `metaData` or `protocol` action.
 #[internal_api]
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -78,13 +78,14 @@ pub(crate) struct FileChange {
     /// Whether the action adds the file to the table or removes it.
     pub kind: FileChangeKind,
     /// The action's `dataChange` flag. `false` means that the action rearranges data without a
-    /// logical change, as a compaction does.
+    /// logical change, as a compaction does. An engine must not skip a `remove` with `false`. The
+    /// file is still removed.
     pub data_change: bool,
     /// The file that the action adds or removes.
     pub file: FileEntry,
 }
 
-/// The kind of a [`FileChange`].
+/// The kind of a [`FileChange`]. An engine must treat a kind that it doesn't know as a conflict.
 #[internal_api]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +105,8 @@ pub(crate) enum FileChangeKind {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FileEntry {
     /// The absolute URL of the file: the action's URI-encoded `path`, resolved against the table
-    /// root.
+    /// root. Compare paths as `Url` values, not as strings. A scan's relative path is resolved
+    /// against the table root before the comparison.
     pub path: Url,
     /// The partition values, by logical partition column name, typed with the column's type. A
     /// null value, or a column without a value, is [`Scalar::Null`]. `None` means that the values
@@ -117,8 +119,8 @@ impl<MODE: ExecutionMode> ConflictedTransaction<UpdateTable, MODE> {
     ///
     /// `winners` must come from [`Self::get_winning_commits`]. Each item reads one winner's commit
     /// file with the engine's JSON handler, so an engine can stop at the first conflict without
-    /// reading later winners. The iterator ends after the first error. A read error is returned
-    /// unchanged.
+    /// reading later winners. The iterator ends after the first error. The engine must treat the
+    /// error as a failure, not as an empty winner. A read error is returned unchanged.
     ///
     /// # Errors
     ///
@@ -145,7 +147,8 @@ impl<MODE: ExecutionMode> ConflictedTransaction<UpdateTable, MODE> {
                 .collect(),
             partitions_known: true,
         };
-        // Stop at the first error: a winner that fails to read may hold a `metaData` action.
+        // Stop at the first error: a winner that fails to read may hold a `metaData` or `protocol`
+        // action.
         Ok(winners
             .iter()
             .map(move |winner| reader.read(winner))
@@ -205,7 +208,8 @@ struct WinnerReader<'a> {
     is_commit_info: Arc<dyn PredicateEvaluator>,
     /// Each partition column of the read snapshot, with its physical name.
     partition_columns: Vec<(StructField, String)>,
-    /// `false` from the first winner with a `metaData` action, which may change the partitioning.
+    /// `false` from the first winner with a `metaData` or `protocol` action, which may change the
+    /// partitioning or the physical column names.
     partitions_known: bool,
 }
 
@@ -238,7 +242,7 @@ impl WinnerReader<'_> {
             ))
         );
         let mut changes = visitor.changes;
-        self.partitions_known &= !changes.changes_metadata;
+        self.partitions_known &= !changes.changes_metadata && !changes.changes_protocol;
         if self.partitions_known {
             for (change, raw) in changes.files.iter_mut().zip(visitor.raw_partition_values) {
                 change.file.partition_values = raw.map(|raw| self.parse(&raw)).transpose()?;

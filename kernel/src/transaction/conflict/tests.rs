@@ -1006,6 +1006,16 @@ const DELETE_INFO: &str = r#"{"commitInfo":{"operation":"DELETE"}}"#;
         ]
     }
 )]
+#[case::unknown_partition_values_after_a_protocol_change(
+    vec![vec![r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#], vec![ADD_A]],
+    |url: &Url| vec![
+        Ok(WinnerChanges { changes_protocol: true, ..WinnerChanges::new(1) }),
+        Ok(WinnerChanges {
+            files: vec![file_change(url, Add, "a.parquet", true, None)],
+            ..WinnerChanges::new(2)
+        }),
+    ]
+)]
 #[case::blind_append_with_an_encoded_path(
     vec![vec![BLIND_APPEND_INFO, ADD_ENCODED]],
     |url: &Url| vec![
@@ -1040,21 +1050,30 @@ fn winner_changes_reads_one_winner_per_item(
     Ok(())
 }
 
-#[rstest]
-fn winner_changes_parses_the_partition_values_by_logical_name(
-    #[values("none", "name")] column_mapping: &str,
-) -> Result<()> {
+/// Creates a table partitioned by the `INTEGER` column `id` and the `STRING` column `name`.
+fn create_partitioned_table(
+    engine: &dyn Engine,
+    column_mapping: &str,
+) -> Result<(Url, TempDir, SnapshotRef)> {
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let url = Url::from_directory_path(tempdir.path()).unwrap();
-    let engine = SyncEngine::new();
     let schema =
         schema_ref! { nullable "id": INTEGER, nullable "name": STRING, nullable "v": LONG };
     let snapshot = create_table(url.as_str(), schema, "test-engine", true)
         .with_table_properties([(COLUMN_MAPPING_MODE, column_mapping)])
         .with_data_layout(DataLayout::partitioned(["id", "name"]))
-        .build(&engine, Box::new(FileSystemCommitter::new()))?
-        .commit(&engine)?
+        .build(engine, Box::new(FileSystemCommitter::new()))?
+        .commit(engine)?
         .unwrap_post_commit_snapshot();
+    Ok((url, tempdir, snapshot))
+}
+
+#[rstest]
+fn winner_changes_parses_the_partition_values_by_logical_name(
+    #[values("none", "name")] column_mapping: &str,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let (url, _tempdir, snapshot) = create_partitioned_table(&engine, column_mapping)?;
     let mut physical = snapshot.table_configuration().physical_partition_columns();
     let (id, name) = (physical.next().unwrap(), physical.next().unwrap());
     assert_eq!(id == "id", column_mapping == "none");
@@ -1094,6 +1113,23 @@ fn winner_changes_parses_the_partition_values_by_logical_name(
         ..WinnerChanges::new(2)
     };
     assert_eq!(changes.next().unwrap()?, expected);
+    Ok(())
+}
+
+#[test]
+fn winner_changes_fails_for_a_partition_value_that_does_not_parse() -> Result<()> {
+    let engine = SyncEngine::new();
+    let (url, _tempdir, _) = create_partitioned_table(&engine, "none")?;
+    let add = r#"{"add":{"path":"a.parquet","partitionValues":{"id":"abc"},"dataChange":true}}"#;
+
+    let mut changes = raw_winner_changes(&engine, &url, &[vec![add]])?.into_iter();
+
+    let error = changes.next().unwrap().unwrap_err();
+    assert!(
+        matches!(&error, KernelError::ParseError(raw, data_type)
+            if raw == "abc" && *data_type == DataType::INTEGER),
+        "unexpected error: {error}"
+    );
     Ok(())
 }
 

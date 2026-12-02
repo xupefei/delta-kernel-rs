@@ -191,6 +191,28 @@ async fn engine_loop_commits_an_append_once(
     Ok(())
 }
 
+#[tokio::test]
+async fn engine_loop_stops_at_a_winning_metadata_change() -> TestResult {
+    let (_tempdir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, get_simple_int_schema(), engine.as_ref(), &[])?;
+    let url = snapshot.table_root().clone();
+    let txn = blind_append(&engine, &snapshot, Box::new(FileSystemCommitter::new()))?;
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(StructField::nullable("extra", DataType::INTEGER))
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    let result = commit_append_with_retries(&engine, txn, &[1, 2]).await;
+
+    let message = result.unwrap_err().to_string();
+    assert_eq!(message, "a winner conflicts with the append");
+    assert!(sorted_rows(&engine, &url)?.is_empty());
+    Ok(())
+}
+
 #[rstest]
 #[tokio::test]
 async fn rebase_keeps_a_schema_change_after_a_winning_blind_append(
