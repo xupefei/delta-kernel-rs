@@ -90,6 +90,7 @@ pub enum FFIKernelError {
     CommitRangeError = 55,
     InvalidIntervalError = 56,
     AlreadyCommitted = 57,
+    LandedWithoutLaterChanges = 58,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -129,6 +130,9 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::MissingVersion(_) => FFIKernelError::MissingVersionError,
             KernelError::StartVersionNotFound { .. } => FFIKernelError::StartVersionNotFound,
             KernelError::AlreadyCommitted { .. } => FFIKernelError::AlreadyCommitted,
+            KernelError::LandedWithoutLaterChanges { .. } => {
+                FFIKernelError::LandedWithoutLaterChanges
+            }
             KernelError::UnpublishedVersion(_) => FFIKernelError::UnpublishedVersionError,
             KernelError::DeletionVector(_) => FFIKernelError::DeletionVectorError,
             KernelError::InvalidUrl(_) => FFIKernelError::InvalidUrlError,
@@ -402,7 +406,8 @@ impl From<EngineExecError> for KernelError {
             | FFIKernelError::MissingVersionError
             | FFIKernelError::UnpublishedVersionError
             | FFIKernelError::StartVersionNotFound
-            | FFIKernelError::AlreadyCommitted) => {
+            | FFIKernelError::AlreadyCommitted
+            | FFIKernelError::LandedWithoutLaterChanges) => {
                 KernelError::generic(format!("engine execution error ({code:?}): {message}"))
             }
             #[cfg(feature = "default-engine-base")]
@@ -419,6 +424,8 @@ impl From<EngineExecError> for KernelError {
 
 #[cfg(test)]
 mod error_code_tests {
+    use rstest::rstest;
+
     use super::*;
 
     fn exec_error(etype: FFIKernelError, message: &str) -> EngineExecError {
@@ -574,20 +581,25 @@ mod error_code_tests {
         ));
     }
 
-    #[test]
-    fn already_committed_error_has_stable_ffi_mapping() {
-        let error = KernelError::already_committed(3u64);
-        assert_eq!(
-            FFIKernelError::from(error),
-            FFIKernelError::AlreadyCommitted
-        );
-        assert_eq!(FFIKernelError::AlreadyCommitted as i32, 57);
-        let message = KernelError::already_committed(3u64).to_string();
-        assert!(message.contains("landed at version 3"), "{message}");
-
-        let err: KernelError = exec_error(FFIKernelError::AlreadyCommitted, "3").into();
-        let expected = "engine execution error (AlreadyCommitted): 3";
-        assert!(matches!(err, KernelError::Generic(message) if message == expected));
+    #[rstest]
+    #[case::already_committed(
+        KernelError::already_committed(3u64),
+        FFIKernelError::AlreadyCommitted,
+        57
+    )]
+    #[case::landed_without_later_changes(
+        KernelError::landed_without_later_changes(3u64),
+        FFIKernelError::LandedWithoutLaterChanges,
+        58
+    )]
+    fn landed_attempt_error_has_stable_ffi_mapping(
+        #[case] error: KernelError,
+        #[case] code: FFIKernelError,
+        #[case] discriminant: i32,
+    ) {
+        assert!(error.to_string().contains("landed at version 3"), "{error}");
+        assert_eq!(FFIKernelError::from(error), code);
+        assert_eq!(code as i32, discriminant);
     }
 
     #[test]
@@ -650,6 +662,14 @@ mod tests {
     #[case::fallback_start_version_not_found(
         FFIKernelError::StartVersionNotFound,
         "Generic delta kernel error: engine execution error (StartVersionNotFound): boom"
+    )]
+    #[case::fallback_already_committed(
+        FFIKernelError::AlreadyCommitted,
+        "Generic delta kernel error: engine execution error (AlreadyCommitted): boom"
+    )]
+    #[case::fallback_landed_without_later_changes(
+        FFIKernelError::LandedWithoutLaterChanges,
+        "Generic delta kernel error: engine execution error (LandedWithoutLaterChanges): boom"
     )]
     fn engine_exec_error_maps_kernel_error_code(
         #[case] etype: FFIKernelError,

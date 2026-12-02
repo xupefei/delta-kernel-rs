@@ -6,9 +6,11 @@ use tempfile::TempDir;
 use test_utils::read_actions_from_commit;
 use url::Url;
 
+use crate::arrow::array::StringArray;
 use crate::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata, WinningCommits,
 };
+use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
 use crate::engine_data::FilteredEngineData;
 use crate::expressions::Scalar;
@@ -92,11 +94,16 @@ impl Committer for IoErrorListingCommitter {
     }
 }
 
-/// Writes each commit with a [`FileSystemCommitter`], and then reports a conflict at its version,
-/// as a storage client that retries a landed write does. The first `n` winner listings fail,
-/// where `n` is the count. The first failure is an IO error if the flag is set. The others fail as
-/// a committer without winner discovery does.
-struct LandThenConflictCommitter(std::cell::Cell<usize>, std::cell::Cell<bool>);
+/// Writes each commit with a [`FileSystemCommitter`], and then reports a conflict at its version
+/// plus the offset, as a storage client that retries a landed write does. An offset above zero
+/// breaks the `CommitResponse::Conflict` contract, which names the attempted version. The first
+/// `n` winner listings fail, where `n` is the count. The first failure is the given error, if there
+/// is one. The others fail as a committer without winner discovery does.
+struct LandThenConflictCommitter(
+    std::cell::Cell<usize>,
+    std::cell::Cell<Option<KernelError>>,
+    Version,
+);
 
 impl Committer for LandThenConflictCommitter {
     fn commit(
@@ -105,7 +112,7 @@ impl Committer for LandThenConflictCommitter {
         actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {
-        let version = commit_metadata.version();
+        let version = commit_metadata.version() + self.2;
         FileSystemCommitter::new().commit(engine, actions, commit_metadata)?;
         Ok(CommitResponse::Conflict { version })
     }
@@ -118,10 +125,10 @@ impl Committer for LandThenConflictCommitter {
     ) -> KernelResult<WinningCommits> {
         if let Some(remaining) = self.0.get().checked_sub(1) {
             self.0.set(remaining);
-            return Err(match self.1.replace(false) {
-                true => KernelError::IOError(std::io::Error::other("simulated listing error")),
-                false => KernelError::unsupported("no winner discovery"),
-            });
+            return Err(self
+                .1
+                .take()
+                .unwrap_or_else(|| KernelError::unsupported("no winner discovery")));
         }
         FileSystemCommitter::new().get_winning_commits(engine, table_root, conflict_version)
     }
@@ -137,6 +144,10 @@ impl Committer for LandThenConflictCommitter {
     ) -> KernelResult<()> {
         Ok(())
     }
+}
+
+fn listing_io_error() -> KernelError {
+    KernelError::IOError(std::io::Error::other("simulated listing error"))
 }
 
 /// Writes each commit with a [`FileSystemCommitter`], and then reports an IO error for it.
@@ -383,20 +394,40 @@ fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
 #[rstest]
 #[case::lost_response(Box::new(LandThenFailCommitter), None, Some("after the write"), true)]
 #[case::storage_retry(
-    Box::new(LandThenConflictCommitter(0.into(), false.into())),
+    Box::new(LandThenConflictCommitter(0.into(), None.into(), 0)),
+    None,
+    None,
+    true
+)]
+#[case::reported_later_version(
+    Box::new(LandThenConflictCommitter(0.into(), None.into(), 1)),
     None,
     None,
     true
 )]
 #[case::listing_io_error(
-    Box::new(LandThenConflictCommitter(1.into(), true.into())),
+    Box::new(LandThenConflictCommitter(1.into(), Some(listing_io_error()).into(), 0)),
     None,
     Some("simulated listing error"),
     true
 )]
+#[case::listing_storage_error(
+    Box::new(LandThenConflictCommitter(
+        1.into(),
+        Some(KernelError::ObjectStore(crate::object_store::Error::Generic {
+            store: "test",
+            source: "simulated storage error".into(),
+        }))
+        .into(),
+        0,
+    )),
+    None,
+    Some("simulated storage error"),
+    true
+)]
 #[case::foreign_winner(Box::new(FileSystemCommitter::new()), Some(OTHER_TXN), None, false)]
 #[case::no_winner_discovery(
-    Box::new(LandThenConflictCommitter(usize::MAX.into(), false.into())),
+    Box::new(LandThenConflictCommitter(usize::MAX.into(), None.into(), 0)),
     None,
     None,
     false
@@ -448,7 +479,8 @@ fn landed_conflict(
     let failures = 1 + usize::from(staged_more);
     let committer = Box::new(LandThenConflictCommitter(
         failures.into(),
-        staged_more.into(),
+        staged_more.then(listing_io_error).into(),
+        0,
     ));
     let mut txn = write_txn(engine, &latest_snapshot(engine, url)?, committer)?;
     if staged_more {
@@ -466,8 +498,12 @@ fn landed_conflict(
 fn assert_landed_error(error: KernelError, staged_more: bool) {
     match (error, staged_more) {
         (KernelError::AlreadyCommitted { version: 1 }, false) => {}
-        (KernelError::InvalidTransactionState(message), true) => {
-            assert!(message.contains("landed at version 1"), "{message}");
+        (error @ KernelError::LandedWithoutLaterChanges { version: 1 }, true) => {
+            let message = error.to_string();
+            assert!(
+                message.contains("staged after the first commit"),
+                "{message}"
+            );
         }
         (error, _) => panic!("unexpected error: {error}"),
     }
@@ -492,7 +528,7 @@ fn get_winning_commits_refuses_a_landed_create_table_attempt() -> Result<()> {
     let url = Url::from_directory_path(tempdir.path()).unwrap();
     let engine = SyncEngine::new();
     let schema = crate::unit_test_utils::test_schema_flat();
-    let committer = Box::new(LandThenConflictCommitter(1.into(), false.into()));
+    let committer = Box::new(LandThenConflictCommitter(1.into(), None.into(), 0));
     let txn = crate::transaction::create_table::create_table(url.as_str(), schema, "e", true)
         .build(&engine, committer)?;
     let conflicted = txn.commit(&engine)?.unwrap_conflicted();
@@ -556,10 +592,40 @@ fn commit_returns_committed_for_a_landed_create_table_attempt() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn commit_fails_for_a_landed_attempt_after_more_changes_were_staged() -> Result<()> {
-    let (engine, url, _tempdir) = setup_table()?;
-    let engine = engine.as_ref();
+/// Each case stages one change after an attempt that landed. `crc-full` supports domain metadata.
+#[rstest]
+#[case::add_files("table-without-dv-small", |_: &dyn Engine, mut txn: Transaction| {
+    let add = crate::unit_test_utils::nullable_add_files(&["extra.parquet"]);
+    txn.add_files(Box::new(ArrowEngineData::new(add)));
+    Ok(txn)
+})]
+#[case::remove_files("table-without-dv-small", |engine: &dyn Engine, mut txn: Transaction| {
+    let snapshot = txn.state.read_snapshot_opt.clone().unwrap();
+    for metadata in snapshot.scan_builder().build()?.scan_metadata(engine)? {
+        txn.remove_files(metadata?.scan_files);
+    }
+    Ok(txn)
+})]
+#[case::with_transaction_id("table-without-dv-small", |_: &dyn Engine, txn: Transaction| {
+    Ok(txn.with_transaction_id("app".to_string(), 1))
+})]
+#[case::with_domain_metadata("crc-full", |_: &dyn Engine, txn: Transaction| {
+    Ok(txn.with_domain_metadata("app.added".to_string(), "configuration".to_string()))
+})]
+#[case::with_commit_info("table-without-dv-small", |_: &dyn Engine, txn: Transaction| {
+    let value = StringArray::from(vec!["value"]);
+    let commit_info = crate::unit_test_utils::string_array_to_engine_data(value);
+    Ok(txn.with_commit_info(commit_info, crate::schema::schema_ref! { nullable "a": STRING }))
+})]
+#[case::with_operation_metrics("table-without-dv-small", |_: &dyn Engine, txn: Transaction| {
+    Ok(txn.with_operation_metrics([("numFiles", Some("1"))]))
+})]
+fn commit_fails_for_a_landed_attempt_after_more_changes_were_staged(
+    #[case] table: &str,
+    #[case] stage: fn(&dyn Engine, Transaction) -> Result<Transaction>,
+) -> Result<()> {
+    let (url, _tempdir) = copy_test_table(table)?;
+    let engine = &SyncEngine::new();
     let txn = write_txn(
         engine,
         &latest_snapshot(engine, &url)?,
@@ -568,14 +634,15 @@ fn commit_fails_for_a_landed_attempt_after_more_changes_were_staged() -> Result<
     let CommitResult::Retryable(retryable) = txn.commit(engine)? else {
         panic!("expected a retryable result");
     };
-    let txn = retryable
-        .transaction
-        .with_transaction_id("app".to_string(), 1);
+    let txn = stage(engine, retryable.transaction)?;
 
     let result = txn.commit(engine);
 
     assert!(
-        matches!(&result, Err(KernelError::InvalidTransactionState(_))),
+        matches!(
+            &result,
+            Err(KernelError::LandedWithoutLaterChanges { version: 1 })
+        ),
         "unexpected result: {result:?}"
     );
     assert_result_error_with_message(result, "staged after the first commit attempt");

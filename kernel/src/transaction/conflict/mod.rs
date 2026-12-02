@@ -27,16 +27,18 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// winner's `commitInfo.txnId`, to find an earlier attempt of this transaction.
     ///
     /// This method borrows the transaction, so the engine can call it again after an error. The
-    /// engine can retry after [`KernelError::IOError`]. Other errors, such as
-    /// `KernelError::ObjectStore`, are returned unchanged. A committer without winner discovery
+    /// committer's errors are returned unchanged. The engine can retry after
+    /// [`KernelError::IOError`] or `KernelError::ObjectStore`. A committer without winner discovery
     /// returns [`KernelError::Unsupported`].
     ///
     /// # Errors
     ///
     /// If the first winner is an earlier attempt of this transaction:
-    /// - [`KernelError::AlreadyCommitted`];
-    /// - [`KernelError::InvalidTransactionState`] instead, if changes were staged after the first
-    ///   commit call. The landed attempt may not hold them.
+    /// - [`KernelError::AlreadyCommitted`], if no change was staged after the first commit call.
+    /// - [`KernelError::LandedWithoutLaterChanges`], if a change was staged after it.
+    ///
+    /// If the first winner holds this `txnId` and another `txnId`, the call returns
+    /// [`KernelError::InvalidTransactionState`].
     pub fn get_winning_commits(&self, engine: &dyn Engine) -> KernelResult<WinningCommits> {
         let state = &self.transaction.state;
         let table_root = state.effective_table_config.table_root();
@@ -57,6 +59,10 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// can land although its commit call failed. [`commit`](super::Transaction::commit) and
     /// [`Self::get_winning_commits`] run the same check.
     ///
+    /// Kernel keeps the transaction's `txnId` only in memory. A transaction built again from the
+    /// table, for example after a restart, gets a new `txnId`, so this method can't find its
+    /// earlier attempts. A rebased transaction keeps the `txnId`.
+    ///
     /// `winners` must start at the conflict version, as those of [`Self::get_winning_commits`] do.
     /// A read error is returned unchanged.
     pub(crate) fn find_landed_attempt(
@@ -74,9 +80,9 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
 
 /// Returns the first winner if its `commitInfo.txnId` is `txn_id`.
 ///
-/// Every attempt of a transaction targets its conflict version, so only the first winner can be a
-/// landed attempt. Kernel reads only `commitInfo.txnId` from its JSON. A winner that holds `txn_id`
-/// and another `txnId` is an error, because it may not be an attempt of the transaction.
+/// Attempts that share a read snapshot target the same version, so only the first winner can be a
+/// landed attempt. Kernel reads only `commitInfo.txnId` from the winner's JSON. A winner that holds
+/// `txn_id` and another `txnId` is an error, because it may not be an attempt of the transaction.
 pub(crate) fn find_landed_winner<'a>(
     engine: &dyn Engine,
     winners: &'a WinningCommits,
@@ -98,7 +104,7 @@ pub(crate) fn find_landed_winner<'a>(
     }
     require!(
         txn_ids.0.iter().all(|id| id == txn_id),
-        KernelError::generic(format!(
+        KernelError::invalid_transaction_state(format!(
             "The winning commit at version {} holds this txnId and another txnId",
             winner.version
         ))

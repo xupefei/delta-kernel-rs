@@ -312,8 +312,9 @@ match txn.commit(&engine)? {
 ```
 
 For table creation, `CommitResult::Committed` is the expected result (version 0).  `Conflicted`
-means another process created the table between your existence check and commit. `Retryable`
-indicates a transient error.
+means another writer created the table first, or an earlier `Retryable` attempt of this
+transaction did. Kernel returns `Committed` for that retry only when the committer can list the
+winning commits. `Retryable` indicates a transient error.
 
 ## Validations
 

@@ -61,6 +61,7 @@ impl TransactionState {
             commit_timestamp,
             txn_id: uuid::Uuid::new_v4().to_string(),
             staged_after_first_attempt: false,
+            staging_generation: 0,
             user_domain_metadata_additions: common_state.domain_metadata_additions,
             system_domain_metadata_additions: vec![],
             provided_row_tracking_high_water_mark: None,
@@ -326,14 +327,12 @@ impl TransactionState {
     }
 
     /// The error for an earlier attempt of this transaction that landed at `version`. It is
-    /// [`KernelError::AlreadyCommitted`], unless changes were staged after the first commit call.
+    /// [`KernelError::AlreadyCommitted`], or [`KernelError::LandedWithoutLaterChanges`] if changes
+    /// were staged after the first commit call.
     pub(super) fn landed_attempt_error(&self, version: Version) -> KernelError {
         match self.staged_after_first_attempt {
             false => KernelError::already_committed(version),
-            true => KernelError::invalid_transaction_state(format!(
-                "An earlier attempt of this transaction landed at version {version}, but changes \
-                 were staged after the first commit attempt"
-            )),
+            true => KernelError::landed_without_later_changes(version),
         }
     }
 

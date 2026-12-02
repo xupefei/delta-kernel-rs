@@ -81,8 +81,11 @@ impl<STATE> Transaction<STATE, Imperative> {
     /// On a conflict, `commit` asks the committer for the commit at the target version. If that
     /// commit holds this transaction's `txnId`, an earlier attempt landed, and `commit` returns
     /// [`CommitResult::Committed`] for it. If changes were staged after the first commit call, it
-    /// returns [`KernelError::InvalidTransactionState`] instead. If the check fails with an IO
-    /// error, `commit` returns [`CommitResult::Retryable`], so that the retry checks again.
+    /// returns [`KernelError::LandedWithoutLaterChanges`] instead. If the check fails with an IO or
+    /// storage error, `commit` returns [`CommitResult::Retryable`], so that the retry checks again.
+    /// The check runs at the target version, whatever version the committer reports. With a
+    /// committer without winner discovery, `commit` returns [`CommitResult::Conflicted`] for a
+    /// landed attempt.
     #[instrument(
         parent = &self.state.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -109,12 +112,12 @@ impl<STATE> Transaction<STATE, Imperative> {
     )]
     pub fn commit(mut self, engine: &dyn Engine) -> KernelResult<CommitResult<STATE>> {
         let commit_start = Instant::now();
-        let staged = self.staged_count();
+        let generation = self.state.staging_generation;
         let first = *self
             .staged_data_changes
-            .first_attempt_staged
-            .get_or_insert(staged);
-        self.state.staged_after_first_attempt = staged != first;
+            .first_attempt_generation
+            .get_or_insert(generation);
+        self.state.staged_after_first_attempt = generation != first;
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
@@ -155,8 +158,8 @@ impl<STATE> Transaction<STATE, Imperative> {
         let (commit_response, committer_duration) =
             self.perform_commit(engine, actions, commit_metadata);
         let commit_response = match commit_response {
-            Ok(CommitResponse::Conflict { version }) if version == commit_version => {
-                self.check_landed_attempt(engine, version)
+            Ok(CommitResponse::Conflict { version: reported }) => {
+                self.check_landed_attempt(engine, commit_version, reported)
             }
             response => response,
         };
@@ -202,6 +205,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         commit_info_schema: SchemaRef,
     ) -> Self {
         self.state.engine_commit_info = Some((engine_commit_info, commit_info_schema));
+        self.state.staging_generation += 1;
         self
     }
 
@@ -215,6 +219,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         self.staged_data_changes
             .add_files_metadata
             .push(add_metadata);
+        self.state.staging_generation += 1;
     }
 }
 
@@ -237,56 +242,47 @@ impl<STATE> Transaction<STATE, Imperative> {
         (commit_response, committer_start.elapsed())
     }
 
-    /// Returns [`CommitResponse::Committed`] for the commit at `version` if it is an earlier
-    /// attempt of this transaction, for example one whose response was lost. Otherwise, or if the
-    /// check fails with an error other than an IO error, it keeps the conflict. It fails with the
-    /// IO error, and if changes were staged after the first commit call.
+    /// Returns [`CommitResponse::Committed`] for the commit at the attempted version if it is an
+    /// earlier attempt of this transaction. Otherwise it keeps the conflict at the reported
+    /// version. It returns an IO error from the check, and a storage error as an IO error. Other
+    /// check errors keep the conflict. If an attempt landed and changes were staged after the first
+    /// commit call, it returns [`KernelError::LandedWithoutLaterChanges`].
     fn check_landed_attempt(
         &self,
         engine: &dyn Engine,
-        version: Version,
+        attempted: Version,
+        reported: Version,
     ) -> KernelResult<CommitResponse> {
         let table_root = self.state.effective_table_config.table_root();
         let committer = &self.state.committer;
         let landed = committer
-            .get_winning_commits(engine, table_root, version)
+            .get_winning_commits(engine, table_root, attempted)
             .and_then(|winners| {
-                winners.validate_for_conflict(table_root, version)?;
+                winners.validate_for_conflict(table_root, attempted)?;
                 let landed = find_landed_winner(engine, &winners, &self.state.txn_id)?;
                 Ok(landed.map(|winner| winner.log_path.file_meta().clone()))
             });
         let file_meta = match landed {
             Ok(Some(file_meta)) => file_meta,
-            Ok(None) => return Ok(CommitResponse::Conflict { version }),
+            Ok(None) => return Ok(CommitResponse::Conflict { version: reported }),
             Err(error @ KernelError::IOError(_)) => return Err(error),
+            #[cfg(feature = "default-engine-base")]
+            Err(error @ KernelError::ObjectStore(_)) => {
+                return Err(KernelError::IOError(std::io::Error::other(error)));
+            }
             Err(error) => {
-                debug!("Kept the conflict at {version}: the landed-attempt check failed: {error}");
-                return Ok(CommitResponse::Conflict { version });
+                debug!(
+                    "Kept the conflict at {reported}: the landed-attempt check at {attempted} \
+                     failed: {error}"
+                );
+                return Ok(CommitResponse::Conflict { version: reported });
             }
         };
         require!(
             !self.state.staged_after_first_attempt,
-            self.state.landed_attempt_error(version)
+            self.state.landed_attempt_error(attempted)
         );
         Ok(CommitResponse::Committed { file_meta })
-    }
-
-    /// The number of staged changes. Each kind only grows, so an equal number means that nothing
-    /// was staged in between. Operation metrics and commit info replace values and aren't counted.
-    fn staged_count(&self) -> usize {
-        let (state, staged) = (&self.state, &self.staged_data_changes);
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        let manifest = usize::from(state.manifest_write.is_some());
-        #[cfg(not(feature = "adaptive-metadata-in-dev"))]
-        let manifest = 0;
-        staged.add_files_metadata.len()
-            + staged.remove_files_metadata.len()
-            + staged.dv_matched_files.len()
-            + state.set_transactions.len()
-            + state.user_domain_metadata_additions.len()
-            + state.user_domain_removals.len()
-            + usize::from(state.provided_row_tracking_high_water_mark.is_some())
-            + manifest
     }
 
     /// Translates a commit response, retaining the transaction on recoverable failures.

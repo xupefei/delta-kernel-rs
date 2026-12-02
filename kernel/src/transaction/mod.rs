@@ -331,6 +331,9 @@ struct TransactionState {
     // Whether changes were staged after the first commit call, so a landed attempt may lack them.
     // Every commit call sets it.
     staged_after_first_attempt: bool,
+    // Grows by one on each imperative staging call and each setter that changes what the commit
+    // writes.
+    staging_generation: u64,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
     // System-generated domain metadata produced by create-table transforms, e.g. clustering.
@@ -480,6 +483,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         V: Into<String>,
     {
         self.state.operation_metrics = Some(collect_operation_metadata(metrics));
+        self.state.staging_generation += 1;
         self
     }
 
@@ -493,6 +497,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         let set_transaction =
             SetTransaction::new(app_id, version, Some(self.state.commit_timestamp));
         self.state.set_transactions.push(set_transaction);
+        self.state.staging_generation += 1;
         self
     }
 
@@ -506,6 +511,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self.state
             .user_domain_metadata_additions
             .push(DomainMetadata::new(domain, configuration));
+        self.state.staging_generation += 1;
         self
     }
 
@@ -1005,19 +1011,25 @@ pub struct PostCommitStats {
 ///
 /// The commit result can be one of the following:
 /// - [`CommitResult::Committed`]: the transaction was successfully committed. It is also the
-///   result when an earlier attempt of this transaction landed at the target version, for example
-///   one whose response was lost. [PostCommitStats] and in the future a post-commit snapshot can
-///   be obtained from the committed transaction.
+///   result when an earlier attempt of this transaction landed at the target version, if the
+///   committer can list the winning commits. Without winner discovery, the retry returns
+///   [`CommitResult::Conflicted`]. If changes were staged after the first commit call, `commit`
+///   returns [`KernelError::LandedWithoutLaterChanges`] instead. [PostCommitStats] and in the
+///   future a post-commit snapshot can be obtained from the committed transaction.
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
-///   transaction must be rebased before retrying. See [`ConflictedTransaction`]. If an earlier
-///   attempt of it landed and the committer can list the winning commits,
-///   [`ConflictedTransaction::get_winning_commits`] returns [`KernelError::AlreadyCommitted`].
-/// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
-///   transaction can be retried without rebasing. If the failed attempt wrote its commit, a retry
-///   that reaches the write returns [`CommitResult::Committed`], if the committer can list the
-///   winning commits. It is also the result when the check for a landed earlier attempt fails
-///   with an IO error, so bound the number of retries. A commit that returns `Err` may have
-///   landed, and Kernel then gives no transaction to retry.
+///   transaction must be rebased before retrying, unless an earlier attempt of it landed. See
+///   [`ConflictedTransaction`]. If an earlier attempt landed and the committer can list the winning
+///   commits, [`ConflictedTransaction::get_winning_commits`] returns
+///   [`KernelError::AlreadyCommitted`], or [`KernelError::LandedWithoutLaterChanges`] if changes
+///   were staged after the first commit call.
+/// - [`CommitResult::Retryable`]: a transient error occurred during the commit. It is an IO
+///   error. A storage error from the check for an earlier attempt is wrapped in
+///   [`KernelError::IOError`]. This transaction can be retried without rebasing. If the failed
+///   attempt wrote its commit, a retry that reaches the write returns [`CommitResult::Committed`]
+///   when the committer can list the winning commits, and [`CommitResult::Conflicted`] otherwise.
+///   Bound the number of retries. After the bound, the outcome is unknown. Report a failure, and
+///   don't rebuild the rows in a new transaction. A commit that returns `Err` may have landed, and
+///   Kernel then gives no transaction to retry.
 #[derive(Debug)]
 #[must_use]
 pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
@@ -1150,9 +1162,9 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
 /// associated error can be inspected via `RetryableTransaction::error`.
 ///
 /// If the failed attempt wrote its commit, a retry that reaches the write returns
-/// [`CommitResult::Committed`] for that version, if the committer can list the winning commits.
-/// Don't stage more changes after the first commit call: if an attempt landed, `commit` then fails
-/// with [`KernelError::InvalidTransactionState`].
+/// [`CommitResult::Committed`] when the committer can list the winning commits, and
+/// [`CommitResult::Conflicted`] otherwise. Don't stage more changes after the first commit call. If
+/// an attempt landed, `commit` then fails with [`KernelError::LandedWithoutLaterChanges`].
 #[derive(Debug)]
 pub struct RetryableTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// The transaction that failed to commit due to a retryable error.
@@ -1264,6 +1276,7 @@ mod tests {
                     commit_timestamp,
                     txn_id,
                     staged_after_first_attempt,
+                    staging_generation,
                     user_domain_metadata_additions,
                     system_domain_metadata_additions,
                     provided_row_tracking_high_water_mark,
@@ -1285,7 +1298,7 @@ mod tests {
                     remove_files_metadata,
                     dv_matched_files,
                     num_dv_updates,
-                    first_attempt_staged,
+                    first_attempt_generation,
                 },
             _state: _,
         } = transaction;
@@ -1310,6 +1323,7 @@ mod tests {
         assert_eq!(commit_timestamp, expected_commit_timestamp);
         assert!(uuid::Uuid::parse_str(&txn_id).is_ok());
         assert!(!staged_after_first_attempt);
+        assert_eq!(staging_generation, 0);
         assert!(user_domain_metadata_additions.is_empty());
         assert!(system_domain_metadata_additions.is_empty());
         assert!(provided_row_tracking_high_water_mark.is_none());
@@ -1322,7 +1336,7 @@ mod tests {
         assert!(!row_tracking_preservation_acknowledged);
         assert!(!is_blind_append);
         assert!(dv_matched_files.is_empty());
-        assert!(first_attempt_staged.is_none());
+        assert!(first_attempt_generation.is_none());
         assert_eq!(num_dv_updates, 0);
         #[cfg(feature = "adaptive-metadata-in-dev")]
         assert!(manifest_write.is_none());
