@@ -245,8 +245,9 @@ match txn.commit(&engine)? {
 > commits, the retry returns `Committed` for that commit. Otherwise, the retry returns `Conflicted`,
 > and Kernel can't tell whether your append landed. Check the table for your rows before you append
 > again. After a restart, Kernel can't find an earlier attempt, because a new transaction gets a new
-> transaction ID (`txnId`). After a restart, use a `txn` application ID (`with_transaction_id`) to
-> make the retry idempotent.
+> transaction ID (`txnId`). To make a retry after a restart safe, stage a `txn` application ID
+> (`with_transaction_id`) before the first commit call, and check it with `get_app_id_version()`
+> before you write again. See [Idempotent writes](./idempotent_writes.md).
 >
 > Don't stage more rows before a retry. If an earlier attempt landed, the retry fails with
 > `KernelError::AmbiguousLandedAttempt`, because Kernel can't tell which of your rows the landed

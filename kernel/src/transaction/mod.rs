@@ -1122,7 +1122,7 @@ impl CommittedTransaction {
 ///    feature, `winner_changes` lists them.
 /// 3. Gets [a rebased transaction], stages its changes again, and commits it.
 ///
-/// If an earlier attempt of this transaction landed, the engine must not retry it, see
+/// If an earlier attempt of this transaction landed, the engine must not retry it. See
 /// [`Transaction::commit`].
 ///
 /// [conflict version]: Self::conflict_version
