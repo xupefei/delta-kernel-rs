@@ -263,8 +263,8 @@ impl WinnerReader<'_> {
 struct ChangesVisitor<'a> {
     table_root: &'a Url,
     changes: WinnerChanges,
-    /// The raw `partitionValues` of each entry of `changes.files`, in the same order. Kernel parses
-    /// them after the whole file, because a `metaData` action can follow the file actions.
+    /// The raw `partitionValues` of each entry of `changes.files`, in the same order. Kernel
+    /// parses them after the whole file, because a `metaData` action can follow the file actions.
     raw_partition_values: Vec<Option<HashMap<String, String>>>,
 }
 
