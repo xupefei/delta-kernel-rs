@@ -46,7 +46,7 @@ use crate::schema::ToSchema;
 use crate::schema::{ArrayType, SchemaRef, StructField, StructType, schema_ref};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::table_features::TableFeature;
-use crate::transaction::conflict::find_landed_winner;
+use crate::transaction::conflict::{find_landed_winner, staged_after_landed_attempt};
 use crate::utils::require;
 use crate::{
     DataType, Engine, EngineData, Expression, ExpressionEvaluator, KernelResult,
@@ -110,9 +110,11 @@ impl<STATE> Transaction<STATE, Imperative> {
     pub fn commit(mut self, engine: &dyn Engine) -> KernelResult<CommitResult<STATE>> {
         let commit_start = Instant::now();
         let staged = self.staged_count();
-        self.staged_data_changes
+        let first = *self
+            .staged_data_changes
             .first_attempt_staged
             .get_or_insert(staged);
+        self.state.staged_after_first_attempt = staged != first;
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
@@ -263,11 +265,8 @@ impl<STATE> Transaction<STATE, Imperative> {
             }
         };
         require!(
-            self.staged_data_changes.first_attempt_staged == Some(self.staged_count()),
-            KernelError::invalid_transaction_state(format!(
-                "An earlier attempt of this transaction landed at version {version}, but changes \
-                 were staged after the first commit attempt"
-            ))
+            !self.state.staged_after_first_attempt,
+            staged_after_landed_attempt(version)
         );
         Ok(CommitResponse::Committed { file_meta })
     }

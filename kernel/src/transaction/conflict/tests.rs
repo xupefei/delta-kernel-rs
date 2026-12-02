@@ -94,9 +94,9 @@ impl Committer for IoErrorListingCommitter {
 
 /// Writes each commit with a [`FileSystemCommitter`], and then reports a conflict at its version,
 /// as a storage client that retries a landed write does. The first `n` winner listings fail,
-/// where `n` is the count: with an IO error if the flag is set, else as a committer without winner
-/// discovery does.
-struct LandThenConflictCommitter(std::cell::Cell<usize>, bool);
+/// where `n` is the count. The first failure is an IO error if the flag is set. The others fail as
+/// a committer without winner discovery does.
+struct LandThenConflictCommitter(std::cell::Cell<usize>, std::cell::Cell<bool>);
 
 impl Committer for LandThenConflictCommitter {
     fn commit(
@@ -118,7 +118,7 @@ impl Committer for LandThenConflictCommitter {
     ) -> KernelResult<WinningCommits> {
         if let Some(remaining) = self.0.get().checked_sub(1) {
             self.0.set(remaining);
-            return Err(match self.1 {
+            return Err(match self.1.replace(false) {
                 true => KernelError::IOError(std::io::Error::other("simulated listing error")),
                 false => KernelError::unsupported("no winner discovery"),
             });
@@ -382,16 +382,21 @@ fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
 
 #[rstest]
 #[case::lost_response(Box::new(LandThenFailCommitter), None, Some("after the write"), true)]
-#[case::storage_retry(Box::new(LandThenConflictCommitter(0.into(), false)), None, None, true)]
+#[case::storage_retry(
+    Box::new(LandThenConflictCommitter(0.into(), false.into())),
+    None,
+    None,
+    true
+)]
 #[case::listing_io_error(
-    Box::new(LandThenConflictCommitter(1.into(), true)),
+    Box::new(LandThenConflictCommitter(1.into(), true.into())),
     None,
     Some("simulated listing error"),
     true
 )]
 #[case::foreign_winner(Box::new(FileSystemCommitter::new()), Some(OTHER_TXN), None, false)]
 #[case::no_winner_discovery(
-    Box::new(LandThenConflictCommitter(usize::MAX.into(), false)),
+    Box::new(LandThenConflictCommitter(usize::MAX.into(), false.into())),
     None,
     None,
     false
@@ -436,7 +441,7 @@ fn commit_checks_the_target_version_for_a_landed_attempt(
 fn get_winning_commits_refuses_a_landed_attempt_that_commit_could_not_check() -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
-    let committer = Box::new(LandThenConflictCommitter(1.into(), false));
+    let committer = Box::new(LandThenConflictCommitter(1.into(), false.into()));
     let txn = write_txn(engine, &latest_snapshot(engine, &url)?, committer)?;
     let conflicted = txn.commit(engine)?.unwrap_conflicted();
 
@@ -450,12 +455,36 @@ fn get_winning_commits_refuses_a_landed_attempt_that_commit_could_not_check() ->
 }
 
 #[test]
+fn get_winning_commits_refuses_a_landed_attempt_after_more_changes_were_staged() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    // The first listing fails with an IO error, and the second one with another error.
+    let committer = Box::new(LandThenConflictCommitter(2.into(), true.into()));
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?, committer)?;
+    let CommitResult::Retryable(retryable) = txn.commit(engine)? else {
+        panic!("expected a retryable result");
+    };
+    let txn = retryable
+        .transaction
+        .with_transaction_id("app".to_string(), 1);
+    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+
+    let result = conflicted.get_winning_commits(engine);
+
+    assert!(
+        matches!(&result, Err(KernelError::InvalidTransactionState(_))),
+        "unexpected result: {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn get_winning_commits_refuses_a_landed_create_table_attempt() -> Result<()> {
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let url = Url::from_directory_path(tempdir.path()).unwrap();
     let engine = SyncEngine::new();
     let schema = crate::unit_test_utils::test_schema_flat();
-    let committer = Box::new(LandThenConflictCommitter(1.into(), false));
+    let committer = Box::new(LandThenConflictCommitter(1.into(), false.into()));
     let txn = crate::transaction::create_table::create_table(url.as_str(), schema, "e", true)
         .build(&engine, committer)?;
     let conflicted = txn.commit(&engine)?.unwrap_conflicted();

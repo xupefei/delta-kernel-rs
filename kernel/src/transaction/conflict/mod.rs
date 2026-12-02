@@ -33,8 +33,10 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     ///
     /// # Errors
     ///
-    /// [`KernelError::AlreadyCommitted`] if the first winner is an earlier attempt of this
-    /// transaction.
+    /// If the first winner is an earlier attempt of this transaction:
+    /// - [`KernelError::AlreadyCommitted`];
+    /// - [`KernelError::InvalidTransactionState`] instead, if changes were staged after the first
+    ///   commit call. That attempt doesn't hold them.
     pub fn get_winning_commits(&self, engine: &dyn Engine) -> KernelResult<WinningCommits> {
         let state = &self.transaction.state;
         let table_root = state.effective_table_config.table_root();
@@ -44,9 +46,17 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
                 .get_winning_commits(engine, table_root, self.conflict_version)?;
         winners.validate_for_conflict(table_root, self.conflict_version)?;
         if let Some(landed) = find_landed_winner(engine, &winners, &state.txn_id)? {
-            return Err(KernelError::already_committed(landed.version));
+            return Err(self.landed_attempt_error(landed.version));
         }
         Ok(winners)
+    }
+
+    /// The error for an earlier attempt of this transaction that landed at `version`.
+    fn landed_attempt_error(&self, version: Version) -> KernelError {
+        match self.transaction.state.staged_after_first_attempt {
+            true => staged_after_landed_attempt(version),
+            false => KernelError::already_committed(version),
+        }
     }
 
     /// Returns the version of the first winner if it is an earlier attempt of this transaction.
@@ -102,6 +112,15 @@ pub(crate) fn find_landed_winner<'a>(
         ))
     );
     Ok(Some(winner))
+}
+
+/// The error for an earlier attempt that landed at `version` without the changes staged after the
+/// first commit call.
+pub(crate) fn staged_after_landed_attempt(version: Version) -> KernelError {
+    KernelError::invalid_transaction_state(format!(
+        "An earlier attempt of this transaction landed at version {version}, but changes were \
+         staged after the first commit attempt"
+    ))
 }
 
 static TXN_ID_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {

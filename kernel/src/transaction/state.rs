@@ -60,6 +60,7 @@ impl TransactionState {
             set_transactions,
             commit_timestamp,
             txn_id: uuid::Uuid::new_v4().to_string(),
+            staged_after_first_attempt: false,
             user_domain_metadata_additions: common_state.domain_metadata_additions,
             system_domain_metadata_additions: vec![],
             provided_row_tracking_high_water_mark: None,

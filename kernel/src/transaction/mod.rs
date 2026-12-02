@@ -328,6 +328,8 @@ struct TransactionState {
     // The `commitInfo.txnId` of every commit attempt of this transaction. One value for all
     // attempts lets a retry find an earlier attempt that landed.
     txn_id: String,
+    // Whether changes were staged after the first commit call. A landed attempt then lacks them.
+    staged_after_first_attempt: bool,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
     // System-generated domain metadata produced by create-table transforms, e.g. clustering.
@@ -1260,6 +1262,7 @@ mod tests {
                     set_transactions,
                     commit_timestamp,
                     txn_id,
+                    staged_after_first_attempt,
                     user_domain_metadata_additions,
                     system_domain_metadata_additions,
                     provided_row_tracking_high_water_mark,
@@ -1305,6 +1308,7 @@ mod tests {
         assert!(set_transactions.is_empty());
         assert_eq!(commit_timestamp, expected_commit_timestamp);
         assert!(uuid::Uuid::parse_str(&txn_id).is_ok());
+        assert!(!staged_after_first_attempt);
         assert!(user_domain_metadata_additions.is_empty());
         assert!(system_domain_metadata_additions.is_empty());
         assert!(provided_row_tracking_high_water_mark.is_none());
