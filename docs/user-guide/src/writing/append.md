@@ -239,13 +239,22 @@ match txn.commit(&engine)? {
 > `commit()` returns a `CommitResult` with three variants: `Committed` on success, `Conflicted` if
 > another writer committed first, and `Retryable` for transient IO errors. Kernel doesn't resolve
 > conflicts automatically. `ConflictedTransaction` lists the winning commits and gives you a rebased
-> transaction. Your connector runs its own conflict checks. A `Retryable` result may already have
-> written the commit. If the committer can list the winning commits, Kernel then returns
-> `Committed` for the retry, because it finds its own earlier attempt. If that check fails,
-> `get_winning_commits` returns `KernelError::AlreadyCommitted` for an append that landed: the
-> append is committed. With a committer that can't list the winning commits, the retry returns
-> `Conflicted`, and Kernel can't tell whether your append landed. Don't stage more rows before a
-> retry. A blind append succeeds when no other writer commits first.
+> transaction. Your connector runs its own conflict checks.
+>
+> A `Retryable` result may already have written the commit. If the committer can list the winning
+> commits, the retry returns `Committed` for that commit. Otherwise, the retry returns `Conflicted`,
+> and Kernel can't tell whether your append landed. Check the table for your rows before you append
+> again. After a restart, Kernel can't find an earlier attempt, because a new transaction gets a new
+> transaction ID (`txnId`).
+>
+> Don't stage more rows before a retry. If an earlier attempt landed, the retry fails with
+> `KernelError::LandedWithoutLaterChanges`. Kernel can't tell which attempt landed, so the landed
+> commit may not hold the extra rows. Don't write the first attempt's rows again. Check the table
+> for the extra rows before you write them in a new transaction.
+>
+> If the landed-attempt check fails with an IO or storage error, `commit` returns `Retryable`
+> again. Bound your retries. After the bound, report a failure, and don't rebuild the rows in a new
+> transaction. A blind append succeeds when no other writer commits first.
 
 ## Blind appends
 
