@@ -15,8 +15,9 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
     ///
     /// Call this when the engine's own conflict checks allow a retry. This call drops the
     /// transaction on any error, including the error for an earlier attempt that landed.
-    /// `winners` must come from [`Self::get_winning_commits`]. The new transaction reads the
-    /// snapshot at [`WinningCommits::end_version`], so its commit tries the next version.
+    /// `winners` must start at the conflict version, as those of [`Self::get_winning_commits`] do.
+    /// The new transaction reads the snapshot at [`WinningCommits::end_version`], so its commit
+    /// tries the next version.
     ///
     /// The new transaction keeps the operation and its parameters, the engine info,
     /// `data_change`, the blind-append flag, the `txnId`, the committer, the dedup-validation
