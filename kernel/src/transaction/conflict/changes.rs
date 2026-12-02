@@ -5,6 +5,7 @@ use std::slice;
 use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::internal_api;
+use itertools::Itertools as _;
 use url::Url;
 
 use crate::actions::visitors::SelectionVectorVisitor;
@@ -12,14 +13,19 @@ use crate::actions::{
     ADD_NAME, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, METADATA_NAME, PROTOCOL_NAME, REMOVE_NAME,
     SET_TRANSACTION_NAME,
 };
-use crate::committer::WinningCommits;
+use crate::committer::{WinningCommit, WinningCommits};
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::expressions::{Scalar, col};
 use crate::scan::transform_spec::parse_partition_value_raw;
-use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, lazy_schema_ref};
-use crate::transaction::{ConflictedTransaction, ExecutionMode};
+use crate::schema::{
+    ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, StructField, lazy_schema_ref,
+};
+use crate::transaction::{ConflictedTransaction, ExecutionMode, UpdateTable};
 use crate::utils::require;
-use crate::{Engine, KernelError, KernelResult, PredicateRef, Version};
+use crate::{
+    Engine, KernelError, KernelResult, KernelResultIterator, PredicateEvaluator, PredicateRef,
+    Version,
+};
 
 /// The changes of one winning commit, read from its commit file. Returned by
 /// [`ConflictedTransaction::winner_changes`].
@@ -61,7 +67,10 @@ pub(crate) struct DomainChange {
 
 /// An `add` or `remove` action of a winning commit.
 ///
-/// A deletion-vector update shows as a remove and an add of the same path.
+/// A deletion-vector update shows as a remove and an add of the same path. Kernel maps the
+/// action's physical partition column names with the read snapshot's schema. The partition values
+/// are unknown for a `remove` without `partitionValues`, and for every file of a winner at or after
+/// the first winner in the range with a `metaData` action.
 #[internal_api]
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -97,69 +106,50 @@ pub(crate) struct FileEntry {
     /// The absolute URL of the file: the action's URI-encoded `path`, resolved against the table
     /// root.
     pub path: Url,
-    /// The partition values, by physical partition column name. A null value, or a column that
-    /// the action doesn't list, is [`Scalar::Null`] of the column's type.
-    pub partition_values: HashMap<String, Scalar>,
+    /// The partition values, by logical partition column name, typed with the column's type. A
+    /// null value, or a column without a value, is [`Scalar::Null`]. `None` means that the values
+    /// are unknown, and an engine must treat the file as one that may match its read.
+    pub partition_values: Option<HashMap<String, Scalar>>,
 }
 
-impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
+impl<MODE: ExecutionMode> ConflictedTransaction<UpdateTable, MODE> {
     /// Returns the changes of each winning commit, in version order.
     ///
-    /// `winners` must come from [`Self::get_winning_commits`]. Kernel reads each winner's commit
-    /// file with the engine's JSON handler, and selects only the fields of [`WinnerChanges`]. A
-    /// read error is returned unchanged.
-    ///
-    /// Kernel parses the partition values with the partition columns and types of the
-    /// transaction's table configuration. After a winner that changes the metadata, they may not
-    /// match that winner's own partitioning.
+    /// `winners` must come from [`Self::get_winning_commits`]. Each item reads one winner's commit
+    /// file with the engine's JSON handler, so an engine can stop at the first conflict without
+    /// reading later winners. The iterator ends after the first error. A read error is returned
+    /// unchanged.
     ///
     /// # Errors
     ///
-    /// The call fails for a winner with more than one `commitInfo` action, because its operation
-    /// and blind-append flag are ambiguous. It also fails for a file action on a partitioned
-    /// table without `partitionValues`, and for a partition value that doesn't parse.
+    /// An item fails for a winner with more than one `commitInfo` action, because its operation
+    /// and blind-append flag are ambiguous. It also fails for a partition value that doesn't parse.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn winner_changes(
+    pub(crate) fn winner_changes<'a>(
         &self,
-        engine: &dyn Engine,
-        winners: &WinningCommits,
-    ) -> KernelResult<Vec<WinnerChanges>> {
-        let table_config = &self.transaction.state.effective_table_config;
+        engine: &'a dyn Engine,
+        winners: &'a WinningCommits,
+    ) -> KernelResult<impl KernelResultIterator<WinnerChanges> + use<'a, MODE>> {
+        let snapshot = self.transaction.state.read_snapshot()?;
+        let table_config = snapshot.table_configuration();
         winners.validate_for_conflict(table_config.table_root(), self.conflict_version)?;
-        let is_commit_info = engine
-            .evaluation_handler()
-            .new_predicate_evaluator(CHANGES_SCHEMA.clone(), IS_COMMIT_INFO.clone())?;
-        let partition_schema = table_config.build_partition_values_parsed_schema();
-        winners
+        let mut reader = WinnerReader {
+            engine,
+            table_root: winners.table_root(),
+            is_commit_info: engine
+                .evaluation_handler()
+                .new_predicate_evaluator(CHANGES_SCHEMA.clone(), IS_COMMIT_INFO.clone())?,
+            partition_columns: (table_config.physical_partition_fields())
+                .map(|(field, physical_name)| (field.clone(), physical_name.to_string()))
+                .collect(),
+            partitions_known: true,
+        };
+        // Stop at the first error: a winner that fails to read may hold a `metaData` action.
+        Ok(winners
             .iter()
-            .map(|winner| {
-                let mut visitor = ChangesVisitor {
-                    table_root: winners.table_root(),
-                    partition_schema: partition_schema.as_ref(),
-                    changes: WinnerChanges::new(winner.version),
-                };
-                let mut commit_info_rows = SelectionVectorVisitor::default();
-                let files = slice::from_ref(winner.log_path.file_meta());
-                let json = engine.json_handler();
-                for actions in json.read_json_files(files, CHANGES_SCHEMA.clone(), None)? {
-                    let actions = actions?;
-                    visitor.visit_rows_of(actions.as_ref())?;
-                    let rows = is_commit_info.evaluate(actions.as_ref())?;
-                    commit_info_rows.visit_rows_of(rows.as_ref())?;
-                }
-                let selection = commit_info_rows.selection_vector;
-                let commit_info_count = selection.iter().filter(|row| **row).count();
-                require!(
-                    commit_info_count <= 1,
-                    KernelError::generic(format!(
-                        "The winning commit at version {} has more than one commitInfo action",
-                        winner.version
-                    ))
-                );
-                Ok(visitor.changes)
-            })
-            .collect()
+            .map(move |winner| reader.read(winner))
+            .take_while_inclusive(Result::is_ok))
     }
 }
 
@@ -178,9 +168,8 @@ impl WinnerChanges {
     }
 }
 
-/// The action fields that [`ChangesVisitor`] reads. The `metaData` and `protocol` fields are
-/// required by the protocol, so a non-null value marks the action. A `remove` can omit its
-/// partition values.
+/// The action fields that [`ChangesVisitor`] reads. The protocol requires the `metaData` and
+/// `protocol` fields, so a non-null value marks the action.
 static CHANGES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable ADD_NAME: {
         not_null "path": STRING,
@@ -209,53 +198,100 @@ static CHANGES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 static IS_COMMIT_INFO: LazyLock<PredicateRef> =
     LazyLock::new(|| Arc::new(col!(COMMIT_INFO_NAME).is_not_null()));
 
+/// Reads one winner per call. Call it in version order, because `partitions_known` carries over.
+struct WinnerReader<'a> {
+    engine: &'a dyn Engine,
+    table_root: &'a Url,
+    is_commit_info: Arc<dyn PredicateEvaluator>,
+    /// Each partition column of the read snapshot, with its physical name.
+    partition_columns: Vec<(StructField, String)>,
+    /// `false` from the first winner with a `metaData` action, which may change the partitioning.
+    partitions_known: bool,
+}
+
+impl WinnerReader<'_> {
+    fn read(&mut self, winner: &WinningCommit) -> KernelResult<WinnerChanges> {
+        let mut visitor = ChangesVisitor {
+            table_root: self.table_root,
+            changes: WinnerChanges::new(winner.version),
+            raw_partition_values: Vec::new(),
+        };
+        let mut commit_info_rows = SelectionVectorVisitor::default();
+        let files = slice::from_ref(winner.log_path.file_meta());
+        let json = self.engine.json_handler();
+        for actions in json.read_json_files(files, CHANGES_SCHEMA.clone(), None)? {
+            let actions = actions?;
+            visitor.visit_rows_of(actions.as_ref())?;
+            let is_commit_info = self.is_commit_info.evaluate(actions.as_ref())?;
+            commit_info_rows.visit_rows_of(is_commit_info.as_ref())?;
+        }
+        let commit_info_count = commit_info_rows
+            .selection_vector
+            .iter()
+            .filter(|row| **row)
+            .count();
+        require!(
+            commit_info_count <= 1,
+            KernelError::generic(format!(
+                "The winning commit at version {} has more than one commitInfo action",
+                winner.version
+            ))
+        );
+        let mut changes = visitor.changes;
+        self.partitions_known &= !changes.changes_metadata;
+        if self.partitions_known {
+            for (change, raw) in changes.files.iter_mut().zip(visitor.raw_partition_values) {
+                change.file.partition_values = raw.map(|raw| self.parse(&raw)).transpose()?;
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Parses raw partition values, keyed by physical name, into values keyed by logical name.
+    fn parse(&self, raw: &HashMap<String, String>) -> KernelResult<HashMap<String, Scalar>> {
+        self.partition_columns
+            .iter()
+            .map(|(field, physical_name)| {
+                let value = parse_partition_value_raw(raw.get(physical_name), field.data_type())?;
+                Ok((field.name().clone(), value))
+            })
+            .collect()
+    }
+}
+
 /// Collects the changes of one commit file.
 struct ChangesVisitor<'a> {
     table_root: &'a Url,
-    partition_schema: Option<&'a SchemaRef>,
     changes: WinnerChanges,
+    /// The raw `partitionValues` of each entry of `changes.files`, in the same order. Kernel parses
+    /// them after the whole file, because a `metaData` action can follow the file actions.
+    raw_partition_values: Vec<Option<HashMap<String, String>>>,
 }
 
 impl ChangesVisitor<'_> {
-    /// Reads the `add` or `remove` action of `row`, from the getters of its fields in schema
-    /// order.
-    fn file_change<'a>(
-        &self,
+    /// Pushes the `add` or `remove` action of `row`, if the row has one. `getters` are the action's
+    /// getters in schema order.
+    fn push_file_change<'a>(
+        &mut self,
         row: usize,
         kind: FileChangeKind,
         [path_name, values_name, data_change_name]: [&str; 3],
         getters: &[&'a dyn GetData<'a>],
-    ) -> KernelResult<Option<FileChange>> {
+    ) -> KernelResult<()> {
         let Some(path) = getters[0].get_str(row, path_name)? else {
-            return Ok(None);
+            return Ok(());
         };
-        let partition_values = match self.partition_schema {
-            None => HashMap::new(),
-            Some(schema) => {
-                let raw: Option<HashMap<String, String>> = getters[1].get_opt(row, values_name)?;
-                let raw = raw.ok_or_else(|| {
-                    KernelError::generic(format!(
-                        "A winning commit has a file action without partitionValues: {path}"
-                    ))
-                })?;
-                schema
-                    .fields()
-                    .map(|field| {
-                        let value =
-                            parse_partition_value_raw(raw.get(field.name()), field.data_type())?;
-                        Ok((field.name().clone(), value))
-                    })
-                    .collect::<KernelResult<_>>()?
-            }
-        };
-        Ok(Some(FileChange {
+        let raw_partition_values = getters[1].get_opt(row, values_name)?;
+        self.changes.files.push(FileChange {
             kind,
             data_change: getters[2].get(row, data_change_name)?,
             file: FileEntry {
                 path: self.table_root.join(path)?,
-                partition_values,
+                partition_values: None,
             },
-        }))
+        });
+        self.raw_partition_values.push(raw_partition_values);
+        Ok(())
     }
 }
 
@@ -277,18 +313,16 @@ impl RowVisitor for ChangesVisitor<'_> {
         let add_names = ["add.path", "add.partitionValues", "add.dataChange"];
         let remove_names = ["remove.path", "remove.partitionValues", "remove.dataChange"];
         for row in 0..row_count {
-            let add = self.file_change(row, FileChangeKind::Add, add_names, &getters[0..3])?;
-            let remove =
-                self.file_change(row, FileChangeKind::Remove, remove_names, &getters[3..6])?;
+            self.push_file_change(row, FileChangeKind::Add, add_names, &getters[0..3])?;
+            self.push_file_change(row, FileChangeKind::Remove, remove_names, &getters[3..6])?;
             let changes = &mut self.changes;
-            changes.files.extend(add.into_iter().chain(remove));
             changes.changes_metadata |= getters[6].get_str(row, "metaData.id")?.is_some();
             changes.changes_protocol |= getters[7]
                 .get_int(row, "protocol.minReaderVersion")?
                 .is_some();
-            if let Some(app_id) = getters[8].get_opt(row, "txn.appId")? {
-                changes.app_ids.push(app_id);
-            }
+            changes
+                .app_ids
+                .extend(getters[8].get_opt(row, "txn.appId")?);
             if let Some(domain) = getters[9].get_opt(row, "domainMetadata.domain")? {
                 let removed = getters[10].get(row, "domainMetadata.removed")?;
                 changes.domains.push(DomainChange { domain, removed });
