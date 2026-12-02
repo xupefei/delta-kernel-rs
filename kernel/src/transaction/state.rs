@@ -325,6 +325,18 @@ impl TransactionState {
         })
     }
 
+    /// The error for an earlier attempt of this transaction that landed at `version`. It is
+    /// [`KernelError::AlreadyCommitted`], unless changes were staged after the first commit call.
+    pub(super) fn landed_attempt_error(&self, version: Version) -> KernelError {
+        match self.staged_after_first_attempt {
+            false => KernelError::already_committed(version),
+            true => KernelError::invalid_transaction_state(format!(
+                "An earlier attempt of this transaction landed at version {version}, but changes \
+                 were staged after the first commit attempt"
+            )),
+        }
+    }
+
     /// Computes the in-commit timestamp for this transaction if ICT is enabled.
     /// Returns `None` if ICT is not enabled on the table. A feature being in the protocol
     /// (`is_feature_supported`) is not sufficient -- the `delta.enableInCommitTimestamps`

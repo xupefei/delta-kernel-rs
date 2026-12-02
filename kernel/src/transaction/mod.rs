@@ -328,7 +328,8 @@ struct TransactionState {
     // The `commitInfo.txnId` of every commit attempt of this transaction. One value for all
     // attempts lets a retry find an earlier attempt that landed.
     txn_id: String,
-    // Whether changes were staged after the first commit call. A landed attempt then lacks them.
+    // Whether changes were staged after the first commit call, so a landed attempt may lack them.
+    // Every commit call sets it.
     staged_after_first_attempt: bool,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,

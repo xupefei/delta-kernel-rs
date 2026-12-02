@@ -46,7 +46,7 @@ use crate::schema::ToSchema;
 use crate::schema::{ArrayType, SchemaRef, StructField, StructType, schema_ref};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::table_features::TableFeature;
-use crate::transaction::conflict::{find_landed_winner, staged_after_landed_attempt};
+use crate::transaction::conflict::find_landed_winner;
 use crate::utils::require;
 use crate::{
     DataType, Engine, EngineData, Expression, ExpressionEvaluator, KernelResult,
@@ -266,7 +266,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         };
         require!(
             !self.state.staged_after_first_attempt,
-            staged_after_landed_attempt(version)
+            self.state.landed_attempt_error(version)
         );
         Ok(CommitResponse::Committed { file_meta })
     }

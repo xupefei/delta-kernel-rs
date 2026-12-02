@@ -352,8 +352,8 @@ pub enum KernelError {
 
     /// An earlier commit attempt of the transaction landed at `version`, so the transaction is
     /// committed there. Load a snapshot at `version` for the post-commit state, and don't check or
-    /// commit the transaction again. The commit holds the changes staged before the first commit
-    /// call. Changes staged after it are not in the table.
+    /// commit the transaction again. If changes were staged after the first commit call, the
+    /// landed-attempt checks return [`KernelError::InvalidTransactionState`] instead.
     #[error(
         "An earlier attempt of this transaction landed at version {version}: the transaction is \
          committed at that version"

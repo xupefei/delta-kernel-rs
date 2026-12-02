@@ -437,44 +437,52 @@ fn commit_checks_the_target_version_for_a_landed_attempt(
     Ok(())
 }
 
-#[test]
-fn get_winning_commits_refuses_a_landed_attempt_that_commit_could_not_check() -> Result<()> {
-    let (engine, url, _tempdir) = setup_table()?;
-    let engine = engine.as_ref();
-    let committer = Box::new(LandThenConflictCommitter(1.into(), false.into()));
-    let txn = write_txn(engine, &latest_snapshot(engine, &url)?, committer)?;
-    let conflicted = txn.commit(engine)?.unwrap_conflicted();
-
-    let result = conflicted.get_winning_commits(engine);
-
-    assert!(
-        matches!(&result, Err(KernelError::AlreadyCommitted { version: 1 })),
-        "unexpected result: {result:?}"
-    );
-    Ok(())
+/// Lands an attempt whose check in `commit` fails with a non-IO error, so that `commit` returns
+/// the conflict. With `staged_more`, a first check fails with an IO error, and a `txn` ID is staged
+/// before the retry.
+fn landed_conflict(
+    engine: &dyn Engine,
+    url: &Url,
+    staged_more: bool,
+) -> Result<crate::transaction::ConflictedTransaction> {
+    let failures = 1 + usize::from(staged_more);
+    let committer = Box::new(LandThenConflictCommitter(
+        failures.into(),
+        staged_more.into(),
+    ));
+    let mut txn = write_txn(engine, &latest_snapshot(engine, url)?, committer)?;
+    if staged_more {
+        let CommitResult::Retryable(retryable) = txn.commit(engine)? else {
+            panic!("expected a retryable result");
+        };
+        txn = retryable
+            .transaction
+            .with_transaction_id("app".to_string(), 1);
+    }
+    Ok(txn.commit(engine)?.unwrap_conflicted())
 }
 
-#[test]
-fn get_winning_commits_refuses_a_landed_attempt_after_more_changes_were_staged() -> Result<()> {
+/// Checks the error for an attempt that landed at version 1.
+fn assert_landed_error(error: KernelError, staged_more: bool) {
+    match (error, staged_more) {
+        (KernelError::AlreadyCommitted { version: 1 }, false) => {}
+        (KernelError::InvalidTransactionState(message), true) => {
+            assert!(message.contains("landed at version 1"), "{message}");
+        }
+        (error, _) => panic!("unexpected error: {error}"),
+    }
+}
+
+#[rstest]
+fn get_winning_commits_refuses_a_landed_attempt_that_commit_could_not_check(
+    #[values(false, true)] staged_more: bool,
+) -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
-    let engine = engine.as_ref();
-    // The first listing fails with an IO error, and the second one with another error.
-    let committer = Box::new(LandThenConflictCommitter(2.into(), true.into()));
-    let txn = write_txn(engine, &latest_snapshot(engine, &url)?, committer)?;
-    let CommitResult::Retryable(retryable) = txn.commit(engine)? else {
-        panic!("expected a retryable result");
-    };
-    let txn = retryable
-        .transaction
-        .with_transaction_id("app".to_string(), 1);
-    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+    let conflicted = landed_conflict(engine.as_ref(), &url, staged_more)?;
 
-    let result = conflicted.get_winning_commits(engine);
+    let result = conflicted.get_winning_commits(engine.as_ref());
 
-    assert!(
-        matches!(&result, Err(KernelError::InvalidTransactionState(_))),
-        "unexpected result: {result:?}"
-    );
+    assert_landed_error(result.unwrap_err(), staged_more);
     Ok(())
 }
 
