@@ -78,14 +78,31 @@ impl<STATE> Transaction<STATE, Imperative> {
     /// `ALTER TABLE` returns a validation error if any data-file batches or manifest writes are
     /// staged. Empty or fully unselected data-file batches are also rejected.
     ///
-    /// On a conflict, `commit` asks the committer for the commit at the target version. If that
-    /// commit holds this transaction's `txnId`, an earlier attempt landed, and `commit` returns
-    /// [`CommitResult::Committed`] for it. If changes were staged after the first commit call, it
-    /// returns [`KernelError::LandedWithoutLaterChanges`] instead. If the check fails with an IO or
-    /// storage error, `commit` returns [`CommitResult::Retryable`], so that the retry checks again.
-    /// The check runs at the target version, whatever version the committer reports. With a
-    /// committer without winner discovery, `commit` returns [`CommitResult::Conflicted`] for a
-    /// landed attempt.
+    /// # Earlier attempts
+    ///
+    /// Every commit call of a transaction writes the same `commitInfo.txnId`, and an attempt can
+    /// land although its call failed. On a conflict, `commit` lists the winning commits and checks
+    /// the first one:
+    /// - If it holds this transaction's `txnId`, an earlier attempt landed, and `commit` returns
+    ///   [`CommitResult::Committed`] for it.
+    /// - If changes were also staged after the first commit call, `commit` returns
+    ///   [`KernelError::AmbiguousLandedAttempt`]. Kernel can't tell which staged changes the
+    ///   landed commit holds. Report a failure, and don't rebuild the rows.
+    /// - If the check fails with an IO or storage error, `commit` returns
+    ///   [`CommitResult::Retryable`] with a [`KernelError::IOError`], so that the retry checks
+    ///   again. Bound the retries. After the bound, the outcome is unknown: report a failure, and
+    ///   don't rebuild the rows.
+    /// - If the check fails otherwise, for example because the committer has no winner discovery,
+    ///   `commit` returns [`CommitResult::Conflicted`]. If the committer can list the winning
+    ///   commits, [`get_winning_commits`](super::ConflictedTransaction::get_winning_commits)
+    ///   checks again and returns [`KernelError::AlreadyCommitted`] or
+    ///   [`KernelError::AmbiguousLandedAttempt`] for a landed attempt.
+    ///
+    /// The conflict and the check use the target version, whatever version the committer reports.
+    /// Kernel keeps the `txnId` only in memory. A rebased transaction keeps it, but a transaction
+    /// built again, for example after a restart, gets a new one and can't find its earlier
+    /// attempts. A commit call that returns `Err` may have landed, and it gives no transaction to
+    /// retry.
     #[instrument(
         parent = &self.state.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -113,11 +130,9 @@ impl<STATE> Transaction<STATE, Imperative> {
     pub fn commit(mut self, engine: &dyn Engine) -> KernelResult<CommitResult<STATE>> {
         let commit_start = Instant::now();
         let generation = self.state.staging_generation;
-        let first = *self
-            .staged_data_changes
+        self.state
             .first_attempt_generation
             .get_or_insert(generation);
-        self.state.staged_after_first_attempt = generation != first;
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
@@ -158,8 +173,8 @@ impl<STATE> Transaction<STATE, Imperative> {
         let (commit_response, committer_duration) =
             self.perform_commit(engine, actions, commit_metadata);
         let commit_response = match commit_response {
-            Ok(CommitResponse::Conflict { version: reported }) => {
-                self.check_landed_attempt(engine, commit_version, reported)
+            Ok(CommitResponse::Conflict { .. }) => {
+                self.check_landed_attempt(engine, commit_version)
             }
             response => response,
         };
@@ -242,45 +257,39 @@ impl<STATE> Transaction<STATE, Imperative> {
         (commit_response, committer_start.elapsed())
     }
 
-    /// Returns [`CommitResponse::Committed`] for the commit at the attempted version if it is an
-    /// earlier attempt of this transaction. Otherwise it keeps the conflict at the reported
-    /// version. It returns an IO error from the check, and a storage error as an IO error. Other
-    /// check errors keep the conflict. If an attempt landed and changes were staged after the first
-    /// commit call, it returns [`KernelError::LandedWithoutLaterChanges`].
+    /// Returns [`CommitResponse::Committed`] if the commit at `version` is an earlier attempt of
+    /// this transaction, and the conflict at `version` otherwise. [`Self::commit`] gives the
+    /// errors.
     fn check_landed_attempt(
         &self,
         engine: &dyn Engine,
-        attempted: Version,
-        reported: Version,
+        version: Version,
     ) -> KernelResult<CommitResponse> {
         let table_root = self.state.effective_table_config.table_root();
         let committer = &self.state.committer;
         let landed = committer
-            .get_winning_commits(engine, table_root, attempted)
+            .get_winning_commits(engine, table_root, version)
             .and_then(|winners| {
-                winners.validate_for_conflict(table_root, attempted)?;
+                winners.validate_for_conflict(table_root, version)?;
                 let landed = find_landed_winner(engine, &winners, &self.state.txn_id)?;
                 Ok(landed.map(|winner| winner.log_path.file_meta().clone()))
             });
         let file_meta = match landed {
             Ok(Some(file_meta)) => file_meta,
-            Ok(None) => return Ok(CommitResponse::Conflict { version: reported }),
+            Ok(None) => return Ok(CommitResponse::Conflict { version }),
             Err(error @ KernelError::IOError(_)) => return Err(error),
             #[cfg(feature = "default-engine-base")]
             Err(error @ KernelError::ObjectStore(_)) => {
                 return Err(KernelError::IOError(std::io::Error::other(error)));
             }
             Err(error) => {
-                debug!(
-                    "Kept the conflict at {reported}: the landed-attempt check at {attempted} \
-                     failed: {error}"
-                );
-                return Ok(CommitResponse::Conflict { version: reported });
+                debug!("Kept the conflict at {version}: the landed-attempt check failed: {error}");
+                return Ok(CommitResponse::Conflict { version });
             }
         };
         require!(
-            !self.state.staged_after_first_attempt,
-            self.state.landed_attempt_error(attempted)
+            !self.state.staged_after_first_attempt(),
+            self.state.landed_attempt_error(version)
         );
         Ok(CommitResponse::Committed { file_meta })
     }

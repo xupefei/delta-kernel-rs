@@ -38,9 +38,6 @@ pub struct Imperative {
     pub(super) dv_matched_files: Vec<FilteredEngineData>,
     // Number of selected files within dv_matched_files (after selection vector is applied)
     pub(super) num_dv_updates: usize,
-    // The staging generation at the first commit call. If an earlier attempt landed, `commit`
-    // returns `Committed` only while the generation is unchanged.
-    pub(super) first_attempt_generation: Option<u64>,
 }
 
 /// Declarative execution mode which stages data-file changes as relation handles.

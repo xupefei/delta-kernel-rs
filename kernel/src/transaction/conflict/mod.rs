@@ -24,7 +24,7 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// version that the committer observes.
     ///
     /// The transaction's committer lists the commits on each call. Kernel reads only the first
-    /// winner's `commitInfo.txnId`, to find an earlier attempt of this transaction.
+    /// winner's `commitInfo.txnId`, for the check of [`commit`](super::Transaction::commit).
     ///
     /// This method borrows the transaction, so the engine can call it again after an error. The
     /// committer's errors are returned unchanged. The engine can retry after
@@ -35,7 +35,7 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     ///
     /// If the first winner is an earlier attempt of this transaction:
     /// - [`KernelError::AlreadyCommitted`], if no change was staged after the first commit call.
-    /// - [`KernelError::LandedWithoutLaterChanges`], if a change was staged after it.
+    /// - [`KernelError::AmbiguousLandedAttempt`], if a change was staged after it.
     ///
     /// If the first winner holds this `txnId` and another `txnId`, the call returns
     /// [`KernelError::InvalidTransactionState`].
@@ -53,15 +53,8 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
         Ok(winners)
     }
 
-    /// Returns the version of the first winner if it is an earlier attempt of this transaction.
-    ///
-    /// Every commit attempt of a transaction writes the same `commitInfo.txnId`, and an attempt
-    /// can land although its commit call failed. [`commit`](super::Transaction::commit) and
-    /// [`Self::get_winning_commits`] run the same check.
-    ///
-    /// Kernel keeps the transaction's `txnId` only in memory. A transaction built again from the
-    /// table, for example after a restart, gets a new `txnId`, so this method can't find its
-    /// earlier attempts. A rebased transaction keeps the `txnId`.
+    /// Returns the version of the first winner if it is an earlier attempt of this transaction, by
+    /// the check of [`commit`](super::Transaction::commit).
     ///
     /// `winners` must start at the conflict version, as those of [`Self::get_winning_commits`] do.
     /// A read error is returned unchanged.

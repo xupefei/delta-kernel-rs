@@ -90,7 +90,7 @@ pub enum FFIKernelError {
     CommitRangeError = 55,
     InvalidIntervalError = 56,
     AlreadyCommitted = 57,
-    LandedWithoutLaterChanges = 58,
+    AmbiguousLandedAttempt = 58,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -130,9 +130,7 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::MissingVersion(_) => FFIKernelError::MissingVersionError,
             KernelError::StartVersionNotFound { .. } => FFIKernelError::StartVersionNotFound,
             KernelError::AlreadyCommitted { .. } => FFIKernelError::AlreadyCommitted,
-            KernelError::LandedWithoutLaterChanges { .. } => {
-                FFIKernelError::LandedWithoutLaterChanges
-            }
+            KernelError::AmbiguousLandedAttempt { .. } => FFIKernelError::AmbiguousLandedAttempt,
             KernelError::UnpublishedVersion(_) => FFIKernelError::UnpublishedVersionError,
             KernelError::DeletionVector(_) => FFIKernelError::DeletionVectorError,
             KernelError::InvalidUrl(_) => FFIKernelError::InvalidUrlError,
@@ -407,7 +405,7 @@ impl From<EngineExecError> for KernelError {
             | FFIKernelError::UnpublishedVersionError
             | FFIKernelError::StartVersionNotFound
             | FFIKernelError::AlreadyCommitted
-            | FFIKernelError::LandedWithoutLaterChanges) => {
+            | FFIKernelError::AmbiguousLandedAttempt) => {
                 KernelError::generic(format!("engine execution error ({code:?}): {message}"))
             }
             #[cfg(feature = "default-engine-base")]
@@ -587,9 +585,9 @@ mod error_code_tests {
         FFIKernelError::AlreadyCommitted,
         57
     )]
-    #[case::landed_without_later_changes(
-        KernelError::landed_without_later_changes(3u64),
-        FFIKernelError::LandedWithoutLaterChanges,
+    #[case::ambiguous_landed_attempt(
+        KernelError::ambiguous_landed_attempt(3u64),
+        FFIKernelError::AmbiguousLandedAttempt,
         58
     )]
     fn landed_attempt_error_has_stable_ffi_mapping(
@@ -667,9 +665,9 @@ mod tests {
         FFIKernelError::AlreadyCommitted,
         "Generic delta kernel error: engine execution error (AlreadyCommitted): boom"
     )]
-    #[case::fallback_landed_without_later_changes(
-        FFIKernelError::LandedWithoutLaterChanges,
-        "Generic delta kernel error: engine execution error (LandedWithoutLaterChanges): boom"
+    #[case::fallback_ambiguous_landed_attempt(
+        FFIKernelError::AmbiguousLandedAttempt,
+        "Generic delta kernel error: engine execution error (AmbiguousLandedAttempt): boom"
     )]
     fn engine_exec_error_maps_kernel_error_code(
         #[case] etype: FFIKernelError,

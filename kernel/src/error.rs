@@ -351,9 +351,7 @@ pub enum KernelError {
     },
 
     /// An earlier commit attempt of the transaction landed at `version`, so the transaction is
-    /// committed there. Load a snapshot at `version` for the post-commit state, and don't check or
-    /// commit the transaction again. If changes were staged after the first commit call,
-    /// [`KernelError::LandedWithoutLaterChanges`] is returned instead.
+    /// committed there. See [`Transaction::commit`](crate::transaction::Transaction::commit).
     #[error(
         "An earlier attempt of this transaction landed at version {version}: the transaction is \
          committed at that version"
@@ -363,15 +361,15 @@ pub enum KernelError {
         version: Version,
     },
 
-    /// An earlier commit attempt of the transaction landed at `version`, and changes were staged
-    /// after the first commit call. Kernel can't tell which attempt landed, so the landed commit
-    /// may not hold the later changes. Don't write the first attempt's changes again. Read the
-    /// commit at `version` before you write the later changes in a new transaction.
+    /// An attempt of this transaction landed at `version`, and changes were staged after the first
+    /// commit call, so Kernel can't tell which staged changes the landed commit holds. The engine
+    /// must report a failure, and must not rebuild the rows. See
+    /// [`Transaction::commit`](crate::transaction::Transaction::commit).
     #[error(
         "An earlier attempt of this transaction landed at version {version}, but changes were \
-         staged after the first commit attempt"
+         staged after the first commit call"
     )]
-    LandedWithoutLaterChanges {
+    AmbiguousLandedAttempt {
         /// The version that holds the earlier attempt.
         version: Version,
     },
@@ -644,10 +642,9 @@ impl KernelError {
             version: version.into(),
         }
     }
-    /// Creates a [`KernelError::LandedWithoutLaterChanges`] for the version of a landed earlier
-    /// attempt.
-    pub fn landed_without_later_changes(version: impl Into<Version>) -> Self {
-        Self::LandedWithoutLaterChanges {
+    /// Creates a [`KernelError::AmbiguousLandedAttempt`] for the version of a landed attempt.
+    pub fn ambiguous_landed_attempt(version: impl Into<Version>) -> Self {
+        Self::AmbiguousLandedAttempt {
             version: version.into(),
         }
     }

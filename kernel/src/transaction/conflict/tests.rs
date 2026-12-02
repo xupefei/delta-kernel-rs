@@ -358,9 +358,14 @@ fn get_winning_commits_returns_the_committer_error_unchanged(
 const OTHER_TXN: &str = r#"{"commitInfo":{"txnId":"other"}}"#;
 const OWN_TXN: &str = r#"{"commitInfo":{"txnId":"OWN"}}"#;
 
+type ErrorCheck = fn(&KernelError) -> bool;
+
 #[rstest]
 #[case::own_txn_id_in_two_rows(vec![vec![OWN_TXN, OWN_TXN]], Ok(Some(1)))]
-#[case::unreadable_winner(vec![vec!["{not json"]], Err("Json error"))]
+#[case::unreadable_winner(
+    vec![vec!["{not json"]],
+    Err((|error: &KernelError| error.to_string().contains("Json error")) as ErrorCheck)
+)]
 #[case::other_txn_ids(
     vec![vec![OTHER_TXN, r#"{"commitInfo":{"txnId":"third"}}"#]],
     Ok(None)
@@ -371,11 +376,14 @@ const OWN_TXN: &str = r#"{"commitInfo":{"txnId":"OWN"}}"#;
 )]
 #[case::own_and_other_txn_id_in_one_winner(
     vec![vec![OTHER_TXN, OWN_TXN]],
-    Err("holds this txnId and another txnId")
+    Err((|error: &KernelError| matches!(
+        error,
+        KernelError::InvalidTransactionState(message) if message.contains("and another txnId")
+    )) as ErrorCheck)
 )]
 fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
     #[case] winners: Vec<Vec<&str>>,
-    #[case] expected: KernelResult<Option<Version>, &str>,
+    #[case] expected: KernelResult<Option<Version>, ErrorCheck>,
 ) -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
@@ -386,7 +394,10 @@ fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
 
     match expected {
         Ok(version) => assert_eq!(landed?.map(|winner| winner.version), version),
-        Err(message) => assert_result_error_with_message(landed, message),
+        Err(is_expected) => {
+            let error = landed.map(|_| ()).unwrap_err();
+            assert!(is_expected(&error), "unexpected error: {error}");
+        }
     }
     Ok(())
 }
@@ -426,6 +437,12 @@ fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
     true
 )]
 #[case::foreign_winner(Box::new(FileSystemCommitter::new()), Some(OTHER_TXN), None, false)]
+#[case::foreign_winner_reported_later(
+    Box::new(LandThenConflictCommitter(0.into(), None.into(), 1)),
+    Some(OTHER_TXN),
+    None,
+    false
+)]
 #[case::no_winner_discovery(
     Box::new(LandThenConflictCommitter(usize::MAX.into(), None.into(), 0)),
     None,
@@ -498,7 +515,7 @@ fn landed_conflict(
 fn assert_landed_error(error: KernelError, staged_more: bool) {
     match (error, staged_more) {
         (KernelError::AlreadyCommitted { version: 1 }, false) => {}
-        (error @ KernelError::LandedWithoutLaterChanges { version: 1 }, true) => {
+        (error @ KernelError::AmbiguousLandedAttempt { version: 1 }, true) => {
             let message = error.to_string();
             assert!(
                 message.contains("staged after the first commit"),
@@ -612,6 +629,9 @@ fn commit_returns_committed_for_a_landed_create_table_attempt() -> Result<()> {
 #[case::with_domain_metadata("crc-full", |_: &dyn Engine, txn: Transaction| {
     Ok(txn.with_domain_metadata("app.added".to_string(), "configuration".to_string()))
 })]
+#[case::with_domain_metadata_removed("crc-full", |_: &dyn Engine, txn: Transaction| {
+    Ok(txn.with_domain_metadata_removed("app.removed".to_string()))
+})]
 #[case::with_commit_info("table-without-dv-small", |_: &dyn Engine, txn: Transaction| {
     let value = StringArray::from(vec!["value"]);
     let commit_info = crate::unit_test_utils::string_array_to_engine_data(value);
@@ -641,11 +661,11 @@ fn commit_fails_for_a_landed_attempt_after_more_changes_were_staged(
     assert!(
         matches!(
             &result,
-            Err(KernelError::LandedWithoutLaterChanges { version: 1 })
+            Err(KernelError::AmbiguousLandedAttempt { version: 1 })
         ),
         "unexpected result: {result:?}"
     );
-    assert_result_error_with_message(result, "staged after the first commit attempt");
+    assert_result_error_with_message(result, "staged after the first commit call");
     Ok(())
 }
 
