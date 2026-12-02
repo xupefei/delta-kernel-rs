@@ -1,8 +1,9 @@
 //! An engine-run OCC retry loop on a real table, through the conflict APIs of
 //! `ConflictedTransaction`.
 //!
-//! Kernel runs no conflict check. The loop below lists the winners, stops at a landed attempt,
-//! runs its own conflict check, and retries on a rebased transaction with its rows staged again.
+//! Kernel runs no conflict check. The loop below lists the winners, runs its own conflict check,
+//! and retries on a rebased transaction with its rows staged again. A landed earlier attempt gives
+//! `Committed` from `commit` itself.
 
 use std::sync::Arc;
 
@@ -76,8 +77,6 @@ impl Committer for LandThenFailCommitter {
 enum Outcome {
     /// This loop committed the transaction at the version.
     Committed(Version),
-    /// An earlier attempt of the transaction landed at the version.
-    Landed(Version),
 }
 
 /// The engine's commit loop for a blind append of `rows`, with a bounded number of attempts.
@@ -99,9 +98,6 @@ async fn commit_append_with_retries(
             CommitResult::Conflicted(conflicted) => conflicted,
         };
         let winners = conflicted.get_winning_commits(engine.as_ref())?;
-        if let Some(version) = conflicted.find_landed_attempt(engine.as_ref(), &winners)? {
-            return Ok(Outcome::Landed(version));
-        }
         // The engine's own check: a blind append conflicts with a metadata or protocol change.
         for changes in conflicted.winner_changes(engine.as_ref(), &winners)? {
             let changes = changes?;
@@ -162,7 +158,13 @@ fn sorted_rows(engine: &Arc<TestEngine>, url: &Url) -> TestResult<Vec<i32>> {
     Outcome::Committed(2),
     vec![1, 2, 10]
 )]
-#[case::landed_attempt(Box::new(LandThenFailCommitter), None, Outcome::Landed(1), vec![1, 2])]
+#[case::landed_attempt(Box::new(LandThenFailCommitter), None, Outcome::Committed(1), vec![1, 2])]
+#[case::landed_rebased_attempt(
+    Box::new(LandThenFailCommitter),
+    Some(10),
+    Outcome::Committed(2),
+    vec![1, 2, 10]
+)]
 #[tokio::test]
 async fn engine_loop_commits_an_append_once(
     #[case] committer: Box<dyn Committer>,
