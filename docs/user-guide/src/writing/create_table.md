@@ -305,7 +305,7 @@ match txn.commit(&engine)? {
         // Another writer created the table concurrently
     }
     CommitResult::Retryable(retry) => {
-        // Transient error. Retry a bounded number of times.
+        // An IO error or a failed check. Retry a bounded number of times.
         println!("Retryable error: {}", retry.error);
     }
 }

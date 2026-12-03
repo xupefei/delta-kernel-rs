@@ -90,12 +90,13 @@ impl<STATE> Transaction<STATE, Imperative> {
     ///   commit holds. Report a failure, and don't rebuild the rows.
     /// - If it doesn't hold this transaction's `txnId`, `commit` returns
     ///   [`CommitResult::Conflicted`].
-    /// - If the check fails, `commit` returns [`CommitResult::Retryable`] with a
-    ///   [`KernelError::IOError`] that holds the error, so that the retry checks again. Bound the
-    ///   retries. After the bound, the outcome is unknown: report a failure, and don't rebuild the
-    ///   rows. A first winner that holds this `txnId` and another `txnId` is a check error. A
-    ///   cancelled check returns the error.
+    /// - If the check fails, `commit` returns [`CommitResult::Retryable`] with its error: an IO
+    ///   error as it is, and another error wrapped in a [`KernelError::IOError`]. The retry checks
+    ///   again. Bound the retries. After the bound, the outcome is unknown: report a failure, and
+    ///   don't rebuild the rows. A first winner that holds this `txnId` and another `txnId` is a
+    ///   check error. A cancelled check returns the error.
     /// - With a committer without winner discovery, `commit` returns [`CommitResult::Conflicted`].
+    ///   An earlier attempt may have landed: check the table before you write again.
     ///
     /// With a committer that can list the winning commits,
     /// [`get_winning_commits`](super::ConflictedTransaction::get_winning_commits) checks again and

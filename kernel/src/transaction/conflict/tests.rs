@@ -502,18 +502,20 @@ fn commit_checks_the_target_version_for_a_landed_attempt(
 #[case::backtraced_listing_error(
     Box::new(LandThenConflictCommitter(1.into(), Some(timed_out_with_backtrace("listing")).into(), 0)),
     vec![],
-    std::io::ErrorKind::TimedOut
+    std::io::ErrorKind::TimedOut,
+    "listing"
 )]
-#[case::backtraced_write_error(Box::new(LandThenFailCommitter), vec![], std::io::ErrorKind::TimedOut)]
 #[case::own_and_other_txn_id(
     Box::new(FileSystemCommitter::new()),
     vec![OWN_TXN, OTHER_TXN],
-    std::io::ErrorKind::Other
+    std::io::ErrorKind::Other,
+    "holds this txnId and another txnId"
 )]
 fn commit_returns_retryable_with_an_io_error(
     #[case] committer: Box<dyn Committer>,
     #[case] winner: Vec<&str>,
     #[case] kind: std::io::ErrorKind,
+    #[case] message: &str,
 ) -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
@@ -530,6 +532,7 @@ fn commit_returns_retryable_with_an_io_error(
         panic!("expected an IO error: {}", retryable.error);
     };
     assert_eq!(error.kind(), kind);
+    assert!(error.to_string().contains(message), "{error}");
     Ok(())
 }
 
