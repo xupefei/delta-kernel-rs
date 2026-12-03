@@ -1152,8 +1152,8 @@ pub struct RetryableTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imper
     /// The transaction that failed to commit due to a retryable error.
     pub transaction: Transaction<STATE, MODE>,
     /// The error that caused the retryable result: an IO error from the commit or from the check
-    /// for an earlier attempt, or another check error wrapped in an IO error. An IO error can be in
-    /// [`KernelError::Backtraced`], so match it through [`KernelError::without_backtrace`].
+    /// for an earlier attempt, or another check error wrapped in an IO error. An IO error can be
+    /// in [`KernelError::Backtraced`], so match it through [`KernelError::without_backtrace`].
     pub error: KernelError,
 }
 

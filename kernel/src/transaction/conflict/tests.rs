@@ -159,7 +159,8 @@ fn timed_out_with_backtrace(message: &str) -> KernelError {
     }
 }
 
-/// Writes each commit with a [`FileSystemCommitter`], and then reports a backtraced IO error for it.
+/// Writes each commit with a [`FileSystemCommitter`], and then reports a backtraced IO error for
+/// it.
 struct LandThenFailCommitter;
 
 impl Committer for LandThenFailCommitter {
