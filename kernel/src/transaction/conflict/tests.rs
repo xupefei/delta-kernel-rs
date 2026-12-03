@@ -150,7 +150,16 @@ fn listing_io_error() -> KernelError {
     KernelError::IOError(std::io::Error::other("simulated listing error"))
 }
 
-/// Writes each commit with a [`FileSystemCommitter`], and then reports an IO error for it.
+/// A `TimedOut` IO error with a backtrace, as `From<std::io::Error>` gives with `RUST_BACKTRACE=1`.
+fn timed_out_with_backtrace(message: &str) -> KernelError {
+    let error = std::io::Error::new(std::io::ErrorKind::TimedOut, message.to_string());
+    KernelError::Backtraced {
+        source: Box::new(KernelError::IOError(error)),
+        backtrace: Box::new(std::backtrace::Backtrace::force_capture()),
+    }
+}
+
+/// Writes each commit with a [`FileSystemCommitter`], and then reports a backtraced IO error for it.
 struct LandThenFailCommitter;
 
 impl Committer for LandThenFailCommitter {
@@ -161,9 +170,9 @@ impl Committer for LandThenFailCommitter {
         commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {
         match FileSystemCommitter::new().commit(engine, actions, commit_metadata)? {
-            CommitResponse::Committed { .. } => Err(KernelError::IOError(std::io::Error::other(
-                "simulated error after the write",
-            ))),
+            CommitResponse::Committed { .. } => {
+                Err(timed_out_with_backtrace("simulated error after the write"))
+            }
             response => Ok(response),
         }
     }
@@ -484,6 +493,43 @@ fn commit_checks_the_target_version_for_a_landed_attempt(
     } else {
         assert_eq!(result.unwrap_conflicted().conflict_version(), 1);
     }
+    Ok(())
+}
+
+/// The result is `Retryable` with an IO error. An IO error keeps its kind, and another check error
+/// is wrapped.
+#[rstest]
+#[case::backtraced_listing_error(
+    Box::new(LandThenConflictCommitter(1.into(), Some(timed_out_with_backtrace("listing")).into(), 0)),
+    vec![],
+    std::io::ErrorKind::TimedOut
+)]
+#[case::backtraced_write_error(Box::new(LandThenFailCommitter), vec![], std::io::ErrorKind::TimedOut)]
+#[case::own_and_other_txn_id(
+    Box::new(FileSystemCommitter::new()),
+    vec![OWN_TXN, OTHER_TXN],
+    std::io::ErrorKind::Other
+)]
+fn commit_returns_retryable_with_an_io_error(
+    #[case] committer: Box<dyn Committer>,
+    #[case] winner: Vec<&str>,
+    #[case] kind: std::io::ErrorKind,
+) -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?, committer)?;
+    if !winner.is_empty() {
+        write_raw_winners(&url, &[winner], &txn.state.txn_id);
+    }
+
+    let CommitResult::Retryable(retryable) = txn.commit(engine)? else {
+        panic!("expected a retryable result");
+    };
+
+    let KernelError::IOError(error) = retryable.error.without_backtrace() else {
+        panic!("expected an IO error: {}", retryable.error);
+    };
+    assert_eq!(error.kind(), kind);
     Ok(())
 }
 

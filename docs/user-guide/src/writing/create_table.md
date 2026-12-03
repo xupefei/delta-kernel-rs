@@ -312,11 +312,11 @@ match txn.commit(&engine)? {
 ```
 
 For table creation, `CommitResult::Committed` is the expected result (version 0). `Conflicted` means
-another writer created the table first. If the committer can't list the winning commits, an earlier
-`Retryable` attempt of this transaction that created the table also gives `Conflicted`. If it can
-list them, that retry returns `Committed`. A retry returns `Retryable` again if the check for an
-earlier attempt fails, and `AmbiguousLandedAttempt` only if changes were staged after the first
-commit call and an attempt landed.
+another writer created the table first. An earlier attempt of this transaction can also give it: see
+the [`Transaction::commit` rustdoc]. `Retryable` means that you can retry the same transaction a
+bounded number of times.
+
+[`Transaction::commit` rustdoc]: https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.Transaction.html#method.commit
 
 ## Validations
 

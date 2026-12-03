@@ -239,13 +239,13 @@ the kernel never touches raw bytes. It works purely with metadata and delegates 
 4. HANDLE RESULT
    CommittedTransaction: success.
    ConflictedTransaction: another writer committed first.
-   RetryableTransaction: transient error. Retry it a bounded
-   number of times. The retry gives Committed if the attempt
-   landed and the committer can list the winners, Conflicted if
-   another writer won or the committer can't list them, Retryable
-   if the check fails, and AmbiguousLandedAttempt only if changes
-   were staged after the first commit call and an attempt landed.
+   RetryableTransaction: an IO error, or a failed check for an
+   earlier attempt. Retry it a bounded number of times.
 ```
+
+The [`Transaction::commit` rustdoc] gives the outcomes of a retry.
+
+[`Transaction::commit` rustdoc]: https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.Transaction.html#method.commit
 
 ## EngineData: staying engine-agnostic
 
