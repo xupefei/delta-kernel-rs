@@ -1151,8 +1151,8 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
 pub struct RetryableTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// The transaction that failed to commit due to a retryable error.
     pub transaction: Transaction<STATE, MODE>,
-    /// The error that caused the retryable result: an IO error from the commit, or the error of the
-    /// check for an earlier attempt, wrapped in an IO error.
+    /// The error that caused the retryable result: an IO error from the commit, or the error of
+    /// the check for an earlier attempt, wrapped in an IO error.
     pub error: KernelError,
 }
 
