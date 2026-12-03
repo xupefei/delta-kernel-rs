@@ -85,9 +85,10 @@ let commit_result = txn.commit(&engine)?;
 ```
 
 The `?` on `txn.commit(&engine)?` only propagates non-recoverable errors. Successful
-commits, conflicts, and retryable I/O errors arrive as the three variants of
-`CommitResult` in the match below. Everything else (auth errors, catalog protocol
-errors, etc.) bubbles out directly.
+commits, conflicts, and retryable errors arrive as the three variants of `CommitResult`
+in the match below. A retryable error is an IO error, or a failed check for an earlier
+attempt: see the [`Transaction::commit` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.Transaction.html#method.commit).
+Everything else (auth errors, catalog protocol errors, etc.) bubbles out directly.
 
 When `txn.commit()` runs, Kernel:
 

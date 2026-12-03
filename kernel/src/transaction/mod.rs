@@ -1029,7 +1029,8 @@ pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// is returned so the caller can resolve the conflict (along with the version which
     /// conflicted).
     Conflicted(ConflictedTransaction<STATE, MODE>),
-    /// An IO (retryable) error occurred during the commit.
+    /// A retryable error occurred: an IO error during the commit, or a failed check for an earlier
+    /// attempt.
     Retryable(RetryableTransaction<STATE, MODE>),
 }
 
