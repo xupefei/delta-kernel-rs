@@ -28,8 +28,9 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     ///
     /// This method borrows the transaction, so the engine can call it again after an error. The
     /// committer's errors are returned unchanged. The engine can retry after
-    /// [`KernelError::IOError`] or `KernelError::ObjectStore`. A committer without winner discovery
-    /// returns [`KernelError::Unsupported`].
+    /// [`KernelError::IOError`] or, with the `default-engine-base` feature,
+    /// `KernelError::ObjectStore`. A committer without winner discovery returns
+    /// [`KernelError::Unsupported`].
     ///
     /// # Errors
     ///

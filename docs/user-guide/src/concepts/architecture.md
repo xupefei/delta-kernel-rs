@@ -239,10 +239,12 @@ the kernel never touches raw bytes. It works purely with metadata and delegates 
 4. HANDLE RESULT
    CommittedTransaction: success.
    ConflictedTransaction: another writer committed first.
-   RetryableTransaction: transient I/O error. Retry it, with a
-   bounded number of attempts. If the failed attempt wrote its
-   commit, the retry returns Committed when the committer can list
-   the winning commits, and Conflicted otherwise.
+   RetryableTransaction: transient error. Retry it a bounded
+   number of times. The retry gives Committed if the attempt
+   landed and the committer can list the winners, Conflicted if
+   another writer won or the committer can't list them, Retryable
+   if the check fails, and AmbiguousLandedAttempt only if changes
+   were staged after the first commit call and an attempt landed.
 ```
 
 ## EngineData: staying engine-agnostic

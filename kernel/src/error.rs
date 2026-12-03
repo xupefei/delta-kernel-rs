@@ -363,9 +363,7 @@ pub enum KernelError {
     },
 
     /// An earlier attempt of this transaction landed at `version`, and changes were staged after
-    /// the first commit call. Kernel can't tell which staged changes the landed commit holds. The
-    /// engine must report a failure, and must not rebuild the rows. See
-    /// [`Transaction::commit`](crate::transaction::Transaction::commit).
+    /// the first commit call. See [`Transaction::commit`](crate::transaction::Transaction::commit).
     #[error(
         "An earlier attempt of this transaction landed at version {version}, but changes were \
          staged after the first commit call"

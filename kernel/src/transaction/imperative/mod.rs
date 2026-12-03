@@ -83,22 +83,23 @@ impl<STATE> Transaction<STATE, Imperative> {
     /// Every commit call of a transaction writes the same `commitInfo.txnId`, and an attempt can
     /// land although its call failed. On a conflict, `commit` lists the winning commits and checks
     /// the first one:
-    /// - If it holds this transaction's `txnId`, an earlier attempt landed, and `commit` returns
-    ///   [`CommitResult::Committed`] for it.
+    /// - If it holds only this transaction's `txnId`, an earlier attempt landed, and `commit`
+    ///   returns [`CommitResult::Committed`] for it.
     /// - If changes were also staged after the first commit call, `commit` returns
     ///   [`KernelError::AmbiguousLandedAttempt`]. Kernel can't tell which staged changes the landed
     ///   commit holds. Report a failure, and don't rebuild the rows.
-    /// - If the check fails with an IO or storage error, `commit` returns
-    ///   [`CommitResult::Retryable`] with a [`KernelError::IOError`], so that the retry checks
-    ///   again. Bound the retries. After the bound, the outcome is unknown: report a failure, and
-    ///   don't rebuild the rows.
-    /// - If it holds another `txnId`, `commit` returns [`CommitResult::Conflicted`].
-    /// - If the check fails with another error, `commit` returns [`CommitResult::Conflicted`]. A
-    ///   committer without winner discovery gives such an error. With a committer that can list the
-    ///   winning commits,
-    ///   [`get_winning_commits`](super::ConflictedTransaction::get_winning_commits) checks again
-    ///   and returns [`KernelError::AlreadyCommitted`] or [`KernelError::AmbiguousLandedAttempt`]
-    ///   for a landed attempt.
+    /// - If it doesn't hold this transaction's `txnId`, `commit` returns
+    ///   [`CommitResult::Conflicted`].
+    /// - If the check fails, `commit` returns [`CommitResult::Retryable`] with a
+    ///   [`KernelError::IOError`] that holds the error, so that the retry checks again. Bound the
+    ///   retries. After the bound, the outcome is unknown: report a failure, and don't rebuild the
+    ///   rows. A first winner that holds this `txnId` and another `txnId` is a check error.
+    /// - With a committer without winner discovery, `commit` returns [`CommitResult::Conflicted`].
+    ///
+    /// With a committer that can list the winning commits,
+    /// [`get_winning_commits`](super::ConflictedTransaction::get_winning_commits) checks again and
+    /// returns [`KernelError::AlreadyCommitted`] or [`KernelError::AmbiguousLandedAttempt`] for a
+    /// landed attempt.
     ///
     /// The conflict and the check use the target version, whatever version the committer reports.
     ///
@@ -279,15 +280,12 @@ impl<STATE> Transaction<STATE, Imperative> {
         let file_meta = match landed {
             Ok(Some(file_meta)) => file_meta,
             Ok(None) => return Ok(CommitResponse::Conflict { version }),
-            Err(error @ KernelError::IOError(_)) => return Err(error),
-            #[cfg(feature = "default-engine-base")]
-            Err(error @ KernelError::ObjectStore(_)) => {
-                return Err(KernelError::IOError(std::io::Error::other(error)));
-            }
-            Err(error) => {
+            Err(error @ KernelError::Unsupported(_)) => {
                 debug!("Kept the conflict at {version}: the landed-attempt check failed: {error}");
                 return Ok(CommitResponse::Conflict { version });
             }
+            Err(error @ KernelError::IOError(_)) => return Err(error),
+            Err(error) => return Err(KernelError::IOError(std::io::Error::other(error))),
         };
         require!(
             !self.state.staged_after_first_attempt(),

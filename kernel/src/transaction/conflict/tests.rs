@@ -422,18 +422,14 @@ fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
     Some("simulated listing error"),
     true
 )]
-#[case::listing_storage_error(
+#[case::listing_other_error(
     Box::new(LandThenConflictCommitter(
         1.into(),
-        Some(KernelError::ObjectStore(crate::object_store::Error::Generic {
-            store: "test",
-            source: "simulated storage error".into(),
-        }))
-        .into(),
+        Some(KernelError::generic("simulated check error")).into(),
         0,
     )),
     None,
-    Some("simulated storage error"),
+    Some("simulated check error"),
     true
 )]
 #[case::foreign_winner(Box::new(FileSystemCommitter::new()), Some(OTHER_TXN), None, false)]
