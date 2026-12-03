@@ -487,9 +487,9 @@ fn commit_checks_the_target_version_for_a_landed_attempt(
     Ok(())
 }
 
-/// Lands an attempt whose check in `commit` fails with a non-IO error, so that `commit` returns
-/// the conflict. With `staged_more`, a first check fails with an IO error, and a `txn` ID is staged
-/// before the retry.
+/// Lands an attempt whose check in `commit` fails as a committer without winner discovery does, so
+/// that `commit` returns the conflict. With `staged_more`, a first check fails with an IO error,
+/// and a `txn` ID is staged before the retry.
 fn landed_conflict(
     engine: &dyn Engine,
     url: &Url,

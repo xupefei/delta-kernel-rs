@@ -1016,8 +1016,9 @@ pub struct PostCommitStats {
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. To retry an
 ///   update-table transaction, rebase it first. See [`ConflictedTransaction`]. If an earlier
 ///   attempt of it landed, don't retry it at all. See [`Transaction::commit`].
-/// - [`CommitResult::Retryable`]: a transient IO error occurred during the commit. This transaction
-///   can be retried without rebasing, a bounded number of times. See [`Transaction::commit`].
+/// - [`CommitResult::Retryable`]: an IO error occurred during the commit, or the check for an
+///   earlier attempt failed. This transaction can be retried without rebasing, a bounded number of
+///   times. See [`Transaction::commit`].
 #[derive(Debug)]
 #[must_use]
 pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {

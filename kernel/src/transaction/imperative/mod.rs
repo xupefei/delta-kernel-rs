@@ -270,20 +270,21 @@ impl<STATE> Transaction<STATE, Imperative> {
     ) -> KernelResult<CommitResponse> {
         let table_root = self.state.effective_table_config.table_root();
         let committer = &self.state.committer;
-        let landed = committer
-            .get_winning_commits(engine, table_root, version)
-            .and_then(|winners| {
-                winners.validate_for_conflict(table_root, version)?;
-                let landed = find_landed_winner(engine, &winners, &self.state.txn_id)?;
-                Ok(landed.map(|winner| winner.log_path.file_meta().clone()))
-            });
+        let winners = committer.get_winning_commits(engine, table_root, version);
+        if let Err(error) = &winners
+            && let KernelError::Unsupported(_) = error.without_backtrace()
+        {
+            debug!("Kept the conflict at {version}: the committer can't list the winners: {error}");
+            return Ok(CommitResponse::Conflict { version });
+        }
+        let landed = winners.and_then(|winners| {
+            winners.validate_for_conflict(table_root, version)?;
+            let landed = find_landed_winner(engine, &winners, &self.state.txn_id)?;
+            Ok(landed.map(|winner| winner.log_path.file_meta().clone()))
+        });
         let file_meta = match landed {
             Ok(Some(file_meta)) => file_meta,
             Ok(None) => return Ok(CommitResponse::Conflict { version }),
-            Err(error @ KernelError::Unsupported(_)) => {
-                debug!("Kept the conflict at {version}: the landed-attempt check failed: {error}");
-                return Ok(CommitResponse::Conflict { version });
-            }
             Err(error @ KernelError::IOError(_)) => return Err(error),
             Err(error) => return Err(KernelError::IOError(std::io::Error::other(error))),
         };
