@@ -237,9 +237,9 @@ match txn.commit(&engine)? {
 
 > [!NOTE]
 > `commit()` returns a `CommitResult` with three variants: `Committed` on success, `Conflicted` if
-> another writer committed first, and `Retryable` for transient IO errors. Kernel doesn't resolve
-> conflicts automatically. `ConflictedTransaction` lists the winning commits and gives you a rebased
-> transaction. Your connector runs its own conflict checks.
+> another writer committed first, and `Retryable` after an IO error or a failed check for an earlier
+> attempt. Kernel doesn't resolve conflicts automatically. `ConflictedTransaction` lists the winning
+> commits and gives you a rebased transaction. Your connector runs its own conflict checks.
 >
 > A `Retryable` result may already have written the commit. The retry returns:
 >
