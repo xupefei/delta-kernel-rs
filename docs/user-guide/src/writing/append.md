@@ -241,21 +241,23 @@ match txn.commit(&engine)? {
 > conflicts automatically. `ConflictedTransaction` lists the winning commits and gives you a rebased
 > transaction. Your connector runs its own conflict checks.
 >
-> A `Retryable` result may already have written the commit. If the committer can list the winning
-> commits, the retry returns `Committed` for that commit. Otherwise, the retry returns `Conflicted`,
-> and Kernel can't tell whether your append landed. Check the table for your rows before you append
-> again. After a restart, Kernel can't find an earlier attempt, because a new transaction gets a new
-> transaction ID (`txnId`). To make a retry after a restart safe, stage a `txn` application ID
-> (`with_transaction_id`) before the first commit call, and check it with `get_app_id_version()`
-> before you write again. See [Idempotent writes](./idempotent_writes.md).
+> A `Retryable` result may already have written the commit. The retry returns:
 >
-> Don't stage more rows before a retry. If an earlier attempt landed, the retry fails with
-> `KernelError::AmbiguousLandedAttempt`, because Kernel can't tell which of your rows the landed
-> commit holds. Report a failure, and don't rebuild the rows.
+> - `Committed` if the attempt landed and the committer can list the winning commits.
+> - `Conflicted` if another writer won, or if the committer can't list the winning commits. In the
+>   second case, check the table for your rows before you append again.
+> - `Retryable` again if the landed-attempt check fails. Bound your retries. After the bound, report
+>   a failure, and don't rebuild the rows.
+> - `Err(KernelError::AmbiguousLandedAttempt)` only if you staged more rows after the first commit
+>   call and an attempt landed. Kernel can't tell which of your rows the landed commit holds. Report
+>   a failure, and don't rebuild the rows. So don't stage more rows before a retry.
 >
-> If the landed-attempt check fails with an IO or storage error, `commit` returns `Retryable`
-> again. Bound your retries. After the bound, report a failure, and don't rebuild the rows in a new
-> transaction. A blind append succeeds when no other writer commits first.
+> After a restart, Kernel can't find an earlier attempt, because a new transaction gets a new
+> transaction ID (`txnId`). To make a retry after a restart safe, stage a `txn` application ID with
+> `with_transaction_id` before the first commit call. Before you write again, check it with
+> `snapshot.reader().get_app_id_version(app_id, &engine)`. See
+> [Idempotent writes](./idempotent_writes.md). A blind append succeeds when no other writer commits
+> first.
 
 ## Blind appends
 

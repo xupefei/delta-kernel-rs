@@ -41,6 +41,9 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
     /// If an earlier attempt of this transaction landed (see [`commit`](Transaction::commit)):
     /// - [`KernelError::AlreadyCommitted`], if no change was staged after the first commit call.
     /// - [`KernelError::AmbiguousLandedAttempt`], if a change was staged after it.
+    ///
+    /// After any other error, the engine can build a new transaction and stage its changes again,
+    /// because [`Self::get_winning_commits`] found no landed attempt.
     pub fn get_rebaseable(
         self,
         engine: &dyn Engine,
