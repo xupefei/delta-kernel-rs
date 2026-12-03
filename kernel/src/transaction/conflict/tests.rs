@@ -487,6 +487,19 @@ fn commit_checks_the_target_version_for_a_landed_attempt(
     Ok(())
 }
 
+#[test]
+fn commit_returns_a_cancelled_check() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let committer = LandThenConflictCommitter(1.into(), Some(KernelError::Cancelled).into(), 0);
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?, Box::new(committer))?;
+
+    let result = txn.commit(engine);
+
+    assert!(matches!(result, Err(KernelError::Cancelled)), "{result:?}");
+    Ok(())
+}
+
 /// Lands an attempt whose check in `commit` fails as a committer without winner discovery does, so
 /// that `commit` returns the conflict. With `staged_more`, a first check fails with an IO error,
 /// and a `txn` ID is staged before the retry.

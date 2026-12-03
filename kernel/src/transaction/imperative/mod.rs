@@ -93,7 +93,8 @@ impl<STATE> Transaction<STATE, Imperative> {
     /// - If the check fails, `commit` returns [`CommitResult::Retryable`] with a
     ///   [`KernelError::IOError`] that holds the error, so that the retry checks again. Bound the
     ///   retries. After the bound, the outcome is unknown: report a failure, and don't rebuild the
-    ///   rows. A first winner that holds this `txnId` and another `txnId` is a check error.
+    ///   rows. A first winner that holds this `txnId` and another `txnId` is a check error. A
+    ///   cancelled check returns the error.
     /// - With a committer without winner discovery, `commit` returns [`CommitResult::Conflicted`].
     ///
     /// With a committer that can list the winning commits,
@@ -285,6 +286,9 @@ impl<STATE> Transaction<STATE, Imperative> {
         let file_meta = match landed {
             Ok(Some(file_meta)) => file_meta,
             Ok(None) => return Ok(CommitResponse::Conflict { version }),
+            Err(error) if matches!(error.without_backtrace(), KernelError::Cancelled) => {
+                return Err(error);
+            }
             Err(error @ KernelError::IOError(_)) => return Err(error),
             Err(error) => return Err(KernelError::IOError(std::io::Error::other(error))),
         };
