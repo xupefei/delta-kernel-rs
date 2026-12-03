@@ -1105,7 +1105,7 @@ fn winner_changes_parses_the_partition_values_by_logical_name(
     let remove = serde_json::json!({ "remove": {
         "path": "b.parquet", "partitionValues": { &id: "8", &name: null }, "dataChange": false,
     }});
-    // The second winner changes the metadata after its add, so Kernel doesn't parse "abc".
+    // The second winner has a `metaData` action, so Kernel leaves its partition values unparsed.
     let unparsed = serde_json::json!({ "add": {
         "path": "c.parquet", "partitionValues": { &id: "abc" }, "dataChange": true,
     }});

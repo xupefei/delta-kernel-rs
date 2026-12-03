@@ -208,8 +208,8 @@ struct WinnerReader<'a> {
     is_commit_info: Arc<dyn PredicateEvaluator>,
     /// Each partition column of the read snapshot, with its physical name.
     partition_columns: Vec<(StructField, String)>,
-    /// `false` from the first winner with a `metaData` or `protocol` action, which may change the
-    /// partitioning or the physical column names.
+    /// `false` from the first winner with a `metaData` action, which may change the partitioning,
+    /// or a `protocol` action, which may change the physical column names.
     partitions_known: bool,
 }
 
